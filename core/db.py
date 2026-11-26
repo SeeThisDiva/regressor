@@ -3,12 +3,11 @@ core/db.py
 SQLite persistence layer for projects, commits, per-run medians, and comparisons.
 """
 
-import json
 import sqlite3
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 MIN_SHA_PREFIX = 4
 
@@ -21,7 +20,9 @@ def resolve_commit_prefix(commits: Sequence[Any], prefix: str) -> Tuple[Optional
     """
     if not prefix or len(prefix) < MIN_SHA_PREFIX:
         return None, f"SHA prefix {prefix!r} is too short (need at least {MIN_SHA_PREFIX} characters)"
-    matches = [c for c in commits if c["sha"].startswith(prefix) or c["short_sha"].startswith(prefix)]
+    matches = [
+        c for c in commits if (c["sha"] or "").startswith(prefix) or (c["short_sha"] or "").startswith(prefix)
+    ]
     if not matches:
         return None, f"commit {prefix!r} not found"
     if len(matches) > 1:
@@ -102,7 +103,7 @@ CREATE TABLE IF NOT EXISTS comparisons (
   fdr_significant BOOLEAN,
   resolution_note TEXT,
   resolution_status TEXT,  -- 'unreviewed' | 'confirmed' | 'false_positive' | 'layout_artifact'
-  canary_status TEXT DEFAULT 'OK',
+  canary_status TEXT DEFAULT 'NOT_RECORDED',
   pmu_status TEXT DEFAULT 'UNAVAILABLE',
   FOREIGN KEY(project_id) REFERENCES projects(id),
   FOREIGN KEY(base_commit_id) REFERENCES commits(id),
@@ -121,8 +122,27 @@ UNIQUE_INDEXES = (
     ("uq_runs_commit_bench_rep", "runs(commit_id, benchmark, rep_index)"),
 )
 
-# Schema initialization runs once per resolved DB path per process.
-_INITIALIZED: set = set()
+# Schema initialization runs once per (resolved DB path, mtime_ns, size) per process.
+_INITIALIZED: Dict[str, Tuple[int, int]] = {}
+
+
+def _find_commits_by_prefix(
+    conn: sqlite3.Connection,
+    sha_prefix: str,
+    project_id: Optional[int] = None,
+    limit: int = 2,
+) -> List[sqlite3.Row]:
+    """Match commits by literal prefix using ``substr`` (immune to LIKE wildcards)."""
+    if not sha_prefix:
+        return []
+    n = len(sha_prefix)
+    sql = "SELECT * FROM commits WHERE (substr(sha, 1, ?) = ? OR substr(short_sha, 1, ?) = ?)"
+    args: List[Any] = [n, sha_prefix, n, sha_prefix]
+    if project_id is not None:
+        sql += " AND project_id = ?"
+        args.append(project_id)
+    args.append(limit)
+    return conn.execute(sql + " ORDER BY id DESC LIMIT ?", args).fetchall()
 
 
 def _find_commit_by_prefix(
@@ -130,16 +150,9 @@ def _find_commit_by_prefix(
     sha_prefix: str,
     project_id: Optional[int] = None,
 ) -> Optional[sqlite3.Row]:
-    """Match a commit by literal prefix using ``substr`` (immune to LIKE wildcards)."""
-    if not sha_prefix:
-        return None
-    n = len(sha_prefix)
-    sql = "SELECT * FROM commits WHERE (substr(sha, 1, ?) = ? OR substr(short_sha, 1, ?) = ?)"
-    args: List[Any] = [n, sha_prefix, n, sha_prefix]
-    if project_id is not None:
-        sql += " AND project_id = ?"
-        args.append(project_id)
-    return conn.execute(sql + " ORDER BY id DESC LIMIT 1", args).fetchone()
+    """Match the newest commit by literal prefix using ``substr`` (immune to LIKE wildcards)."""
+    rows = _find_commits_by_prefix(conn, sha_prefix, project_id=project_id, limit=1)
+    return rows[0] if rows else None
 
 
 def _get_previous_commit(
@@ -179,17 +192,34 @@ class Database:
 
     def __init__(self, db_path: str = "regressor.db"):
         self.db_path = str(db_path)
+        self._mem_conn: Optional[sqlite3.Connection] = None
+        if self.db_path == ":memory:":
+            self._mem_conn = sqlite3.connect(":memory:")
+            self._mem_conn.row_factory = sqlite3.Row
+            self.init_db()
+            return
         p = Path(self.db_path)
         key = str(p.resolve())
-        if key not in _INITIALIZED or not p.exists() or p.stat().st_size == 0:
+        stat = p.stat() if p.exists() else None
+        sig = (stat.st_mtime_ns, stat.st_size) if stat is not None else None
+        if sig is None or sig[1] == 0 or _INITIALIZED.get(key) != sig:
             self.init_db()
-            _INITIALIZED.add(key)
+            if p.exists():
+                st_after = p.stat()
+                _INITIALIZED[key] = (st_after.st_mtime_ns, st_after.st_size)
 
     @contextmanager
     def get_conn(self):
         """Yield a transactional SQLite connection with row access by column name."""
+        if self._mem_conn is not None:
+            conn = self._mem_conn
+            conn.execute("PRAGMA foreign_keys = ON")
+            with conn:
+                yield conn
+            return
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA foreign_keys = ON")
         try:
             with conn:
@@ -306,30 +336,30 @@ class Database:
             )
             return cur.lastrowid
 
-    def insert_run(
-        self,
-        commit_id: int,
-        benchmark: str,
-        rep_index: int,
-        sample_file_path: str,
-        median_ns: float,
-        pmu_metrics: Optional[Dict[str, Any]] = None,
-    ) -> int:
-        """Upsert a single benchmark repetition median for a commit."""
-        pmu_json = json.dumps(pmu_metrics or {})
-        with self.get_conn() as conn:
-            cur = conn.cursor()
-            cur.execute(
-                self._UPSERT_RUN,
-                (commit_id, benchmark, rep_index, sample_file_path, median_ns, pmu_json),
-            )
-            return cur.lastrowid
-
     def insert_runs_bulk(self, rows: Iterable[Tuple[int, str, int, str, float]]) -> int:
         """Upsert ``(commit_id, benchmark, rep_index, sample_file_path, median_ns)`` rows in one transaction."""
         payload = [(c, b, r, f, m, "{}") for c, b, r, f, m in rows]
         with self.get_conn() as conn:
             conn.executemany(self._UPSERT_RUN, payload)
+        return len(payload)
+
+    def replace_commit_runs(
+        self,
+        commit_id: int,
+        runs_by_benchmark: Mapping[str, Sequence[float]],
+    ) -> int:
+        """Replace each benchmark's stored repetition medians for ``commit_id``, pruning stale higher indices."""
+        payload: List[Tuple[int, str, int, str, float, str]] = []
+        with self.get_conn() as conn:
+            for bench, medians in runs_by_benchmark.items():
+                conn.execute(
+                    "DELETE FROM runs WHERE commit_id = ? AND benchmark = ? AND rep_index > ?",
+                    (commit_id, bench, len(medians)),
+                )
+                for idx, m in enumerate(medians, start=1):
+                    payload.append((commit_id, bench, idx, "", float(m), "{}"))
+            if payload:
+                conn.executemany(self._UPSERT_RUN, payload)
         return len(payload)
 
     def insert_comparison(
@@ -428,22 +458,6 @@ class Database:
                 )
             ]
 
-    def project_summary(self, project_id: int) -> Dict[str, int]:
-        """Return commit, comparison, FDR flag, and confirmed regression counts for one project."""
-        with self.get_conn() as conn:
-            row = conn.execute(
-                """
-                SELECT (SELECT COUNT(*) FROM commits WHERE project_id = :p) AS commits,
-                       (SELECT COUNT(*) FROM comparisons WHERE project_id = :p) AS comparisons,
-                       (SELECT COUNT(*) FROM comparisons WHERE project_id = :p
-                            AND verdict = 'flag' AND fdr_significant) AS flags,
-                       (SELECT COUNT(*) FROM comparisons WHERE project_id = :p
-                            AND resolution_status = 'confirmed') AS confirmed
-                """,
-                {"p": project_id},
-            ).fetchone()
-            return dict(row)
-
     def get_all_projects_summary(self) -> List[Dict[str, Any]]:
         """Return all projects with commit, comparison, FDR flag, and confirmed counts in one query."""
         with self.get_conn() as conn:
@@ -468,14 +482,26 @@ class Database:
             dup = conn.execute(
                 """
                 SELECT id, (SELECT MIN(c2.id) FROM commits c2
-                            WHERE c2.project_id = c.project_id AND c2.sha = c.sha) AS keep
+                            WHERE c2.project_id IS c.project_id AND c2.sha IS c.sha) AS keep
                 FROM commits c
                 """
             ).fetchall()
             moved = 0
             for r in dup:
-                if r["id"] != r["keep"]:
+                if r["keep"] is not None and r["id"] != r["keep"]:
+                    conn.execute(
+                        "UPDATE OR IGNORE runs SET commit_id = ? WHERE commit_id = ?",
+                        (r["keep"], r["id"]),
+                    )
                     conn.execute("DELETE FROM runs WHERE commit_id = ?", (r["id"],))
+                    conn.execute(
+                        "UPDATE comparisons SET base_commit_id = ? WHERE base_commit_id = ?",
+                        (r["keep"], r["id"]),
+                    )
+                    conn.execute(
+                        "UPDATE comparisons SET cand_commit_id = ? WHERE cand_commit_id = ?",
+                        (r["keep"], r["id"]),
+                    )
                     conn.execute("DELETE FROM commits WHERE id = ?", (r["id"],))
                     moved += 1
             runs = conn.execute(
@@ -500,25 +526,23 @@ class Database:
         sha_prefix: str,
         project_id: Optional[int] = None,
     ) -> Optional[sqlite3.Row]:
-        """Look up the newest commit matching a SHA prefix (safely escaping wildcard chars)."""
+        """Look up the newest commit matching a SHA prefix (literal prefix via ``substr``)."""
         with self.get_conn() as conn:
             return _find_commit_by_prefix(conn, sha_prefix, project_id=project_id)
-
-    def get_previous_commit(self, project_id: int, commit_id: int) -> Optional[sqlite3.Row]:
-        """Return the commit immediately preceding ``commit_id`` in the same project."""
-        with self.get_conn() as conn:
-            return _get_previous_commit(conn, project_id, commit_id)
 
     def get_commit_details(
         self,
         sha_prefix: str,
         project_id: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Fetch a commit by prefix along with its preceding commit and grouped run medians."""
+        """Fetch a commit by unique prefix along with its preceding commit and grouped run medians."""
         with self.get_conn() as conn:
-            commit = _find_commit_by_prefix(conn, sha_prefix, project_id=project_id)
-            if commit is None:
+            matches = _find_commits_by_prefix(conn, sha_prefix, project_id=project_id, limit=2)
+            if not matches:
                 return None
+            if len(matches) > 1:
+                raise ValueError(f"SHA prefix {sha_prefix!r} is ambiguous (matches multiple commits); use more characters")
+            commit = matches[0]
             prev_commit = _get_previous_commit(conn, commit["project_id"], commit["id"])
             runs_by_benchmark = _fetch_commit_runs_by_benchmark(conn, commit["id"])
             return {
@@ -551,8 +575,3 @@ class Database:
         """Delete all stored comparisons for a project."""
         with self.get_conn() as conn:
             conn.execute("DELETE FROM comparisons WHERE project_id = ?", (project_id,))
-
-    def get_all_projects(self) -> List[sqlite3.Row]:
-        """Return all registered projects ordered by name."""
-        with self.get_conn() as conn:
-            return conn.execute("SELECT * FROM projects ORDER BY name ASC").fetchall()

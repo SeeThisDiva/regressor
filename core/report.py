@@ -20,9 +20,9 @@ except ImportError:  # pragma: no cover
 from core.db import Database
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-_SAFE_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-_SAFE_SVG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.svg$")
-_HEX_TOKEN_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_SAFE_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+_SAFE_SVG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.svg\Z")
+_HEX_TOKEN_RE = re.compile(r"^[0-9a-f]{7,40}\Z")
 _STUDY1_FLAMEGRAPH_HINTS = {
     "flamegraph_diff.svg": ["0a446ec"],
     "flamegraph_candidate_0a446ec.svg": ["0a446ec"],
@@ -39,7 +39,7 @@ def _safe_md(val: Any) -> str:
 
 
 def _report_heading(results: List[Dict[str, Any]]) -> str:
-    flagged = [r for r in results if r["final_verdict"] == "flag"]
+    flagged = [r for r in results if r.get("final_verdict", r.get("verdict")) == "flag"]
     if not flagged:
         return "No significant change"
     if any(r["shift_pct"] > 0 for r in flagged):
@@ -71,7 +71,7 @@ def render_markdown(
         "|---|---:|---:|---:|---|---:|---|",
     ]
     for r in results:
-        verdict = "**flag**" if r["final_verdict"] == "flag" else "ok"
+        verdict = "**flag**" if r.get("final_verdict", r.get("verdict")) == "flag" else "ok"
         lo, hi = r["shift_ci95_pct"]
         bench_s = _safe_md(r["benchmark"])
         # At the exact-test floor the p-value only indicates every pair moved the same way.
@@ -141,7 +141,7 @@ def load_project_noise_floor_multiplier(
     try:
         raw = tomllib.loads(conf.read_text(encoding="utf-8"))
         return float(raw.get("noise_floor_multiplier", default))
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         return default
 
 
@@ -155,7 +155,7 @@ def sanitize_issue_url(url: Any) -> Optional[str]:
     parsed = urlsplit(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return None
-    return cleaned
+    return cleaned.replace("(", "%28").replace(")", "%29")
 
 
 def sanitize_flamegraph_name(name: Any, assets_dir: Optional[Path] = None) -> Optional[str]:
@@ -243,10 +243,13 @@ def load_triage_entries(
         if not bench or not commit:
             continue
         status = str(item.get("status") or "unreviewed").strip() or "unreviewed"
+        if status not in VALID_TRIAGE_STATUSES:
+            status = "unreviewed"
         note = str(item.get("note") or "")
         issue_url = sanitize_issue_url(item.get("issue_url"))
         fg_raw = item.get("flamegraph") or item.get("flamegraph_svg")
-        flamegraph = sanitize_flamegraph_name(fg_raw, assets_dir=fg_dir if fg_dir.is_dir() else None)
+        check_dir = fg_dir if (assets_dir is not None or fg_dir.is_dir()) else None
+        flamegraph = sanitize_flamegraph_name(fg_raw, assets_dir=check_dir)
         entries.append({
             "benchmark": bench,
             "commit": commit,
@@ -271,6 +274,8 @@ def _sha_matches(entry_sha: str, full_sha: str, short_sha: str = "") -> int:
         return 900 + len(e)
     if len(e) >= 4 and ((f and f.startswith(e)) or (s and s.startswith(e))):
         return 500 + len(e)
+    if f and not (f.startswith(e) or e.startswith(f)):
+        return 0
     if len(s) >= 4 and e.startswith(s):
         return 400 + len(s)
     if len(f) >= 4 and e.startswith(f):
@@ -394,6 +399,8 @@ def compute_summary_from_records(
     commits_by_sha = {c["sha"]: c for c in commit_dicts if c.get("sha")}
 
     bench_set = set(benchmarks or ())
+    if benchmarks is not None and bench_set:
+        comp_dicts = [c for c in comp_dicts if str(c.get("benchmark") or "") in bench_set]
     if not bench_set:
         bench_set = {str(c["benchmark"]) for c in comp_dicts if c.get("benchmark")}
 
@@ -465,14 +472,17 @@ def compute_summary_from_records(
                 unreviewed += 1
 
             _record_issue(issue_url, cand_short or cand_full[:7], bench, status, note)
+            shift_val = comp.get("shift_pct")
+            p_val = comp.get("p_value")
+            floor_val = comp.get("noise_floor_pct")
             flagged_items.append({
                 "base_sha": str(comp.get("base_sha") or ""),
                 "cand_sha": cand_short,
                 "cand_full_sha": cand_full,
                 "benchmark": bench,
-                "shift_pct": round(float(comp.get("shift_pct", 0.0)), 2),
-                "p_value": float(comp.get("p_value", 1.0)),
-                "noise_floor_pct": round(float(comp.get("noise_floor_pct", 0.0)), 2),
+                "shift_pct": round(0.0 if shift_val is None else float(shift_val), 2),
+                "p_value": 1.0 if p_val is None else float(p_val),
+                "noise_floor_pct": round(0.0 if floor_val is None else float(floor_val), 2),
                 "session_gap_min": comp.get("session_gap_min"),
                 "status": status,
                 "note": note,
@@ -490,6 +500,7 @@ def compute_summary_from_records(
     # flagged comparisons (for example, sub-threshold candidates investigated separately like 8f5d947).
     confirmed_extra = 0
     layout_artifacts_extra = 0
+    candidate_commits = commit_dicts[1:] if (len(commit_dicts) > 1 and comp_dicts) else commit_dicts
     for idx, t in enumerate(triage_list):
         if idx in matched_triage_indices:
             continue
@@ -500,7 +511,7 @@ def compute_summary_from_records(
         matched_commit = next(
             (
                 c
-                for c in commit_dicts
+                for c in candidate_commits
                 if _sha_matches(t_commit, str(c.get("sha") or ""), str(c.get("short_sha") or "")) > 0
             ),
             None,

@@ -35,12 +35,17 @@ def binom_ci(k: int, n: int, level: float = 0.95) -> List[float]:
     return [round(100 * ci.low, 2), round(100 * ci.high, 2)]
 
 
+def _rep_sort_key(path: Path) -> tuple[int, str]:
+    m = re.search(r"_rep(\d+)\.txt\Z", path.name)
+    return (int(m.group(1)) if m else -1, path.name)
+
+
 def load_session_medians(session_dir: Path, benches: Iterable[str]) -> Dict[str, List[float]]:
     """Load per-run medians from a single-session study directory, in run order."""
     out: Dict[str, List[float]] = {}
     root = Path(session_dir)
     for bench in benches:
-        meds = [read_sample_median(f) for f in sorted(root.glob(f"{bench}_rep*.txt"))]
+        meds = [read_sample_median(f) for f in sorted(root.glob(f"{bench}_rep*.txt"), key=_rep_sort_key)]
         if meds:
             out[bench] = meds
     return out
@@ -72,8 +77,12 @@ def aa_random_split(
     seed: int = 42,
 ) -> Dict[str, Any]:
     """Shuffle a session's runs and split them in half ``trials`` times (without replacement)."""
+    if trials < 1:
+        raise ValueError("trials must be >= 1")
     rng = np.random.default_rng(seed)
     x = np.asarray(medians, dtype=np.float64)
+    if x.ndim != 1 or len(x) < 2:
+        raise ValueError("aa_random_split requires at least 2 medians")
     half = len(x) // 2
     flags = _resample_flag_count(rng, x, half, trials, alpha)
     return {
@@ -87,6 +96,8 @@ def aa_random_split(
 def aa_contiguous_split(medians: List[float], alpha: float = 0.01) -> Dict[str, Any]:
     """Compare the first half of a session against the second half (within-session drift)."""
     x = np.asarray(medians, dtype=np.float64)
+    if x.ndim != 1 or len(x) < 2:
+        raise ValueError("aa_contiguous_split requires at least 2 medians")
     half = len(x) // 2
     r = compare_distributions(x[:half], x[half:2 * half], alpha=alpha)
     return {

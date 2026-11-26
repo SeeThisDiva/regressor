@@ -62,6 +62,8 @@ class PyMicroAdapter(BaseAdapter):
         op = _WORKLOADS.get(bench_name)
         if op is None:
             raise ValueError(f"unknown benchmark {bench_name!r}")
+        if iters < 1 or warmup < 0 or inject_ns < 0:
+            raise ValueError(f"Invalid run parameters: iters={iters}, warmup={warmup}, inject_ns={inject_ns}")
 
         extra = inject_ns + self.variant_extra_ns.get(artifact or "", 0)
         for _ in range(warmup):

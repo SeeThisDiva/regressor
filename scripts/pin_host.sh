@@ -38,7 +38,7 @@ Kernel Boot Isolation Guidance (persistent across reboots):
     isolcpus=2,3 nohz_full=2,3 rcu_nocbs=2,3
 
 Running Benchmarks Pinned to an Isolated Core:
-  taskset -c 2 nice -n -20 ./target/release/noise-bench find_iter_userid 2000 200
+  taskset -c 2 nice -n -20 ./noise-bench/target/release/noise-bench find_iter_userid 2000 200
   taskset -c 2 nice -n -20 python3 regressor.py compare-interleaved --adapter RegexAdapter ...
 EOF
 }

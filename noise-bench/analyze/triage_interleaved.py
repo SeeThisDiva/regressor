@@ -56,14 +56,14 @@ def run_pinned_interleaved(
     overrides = _load_iters_overrides(iters_config)
     adapter = RegexAdapter()
 
-    with PinnedExecutionContext(cpu_id=cpu_id, high_priority=True) as pin_ctx:
-        br_base = adapter.build(base_ref, workdir=workdir)
-        if not br_base.ok or not br_base.artifact:
-            raise RuntimeError(f"Base build failed for {base_ref}: {br_base.log_tail}")
-        br_cand = adapter.build(cand_ref, workdir=workdir)
-        if not br_cand.ok or not br_cand.artifact:
-            raise RuntimeError(f"Cand build failed for {cand_ref}: {br_cand.log_tail}")
+    br_base = adapter.build(base_ref, workdir=workdir)
+    if not br_base.ok or not br_base.artifact:
+        raise RuntimeError(f"Base build failed for {base_ref}: {br_base.log_tail}")
+    br_cand = adapter.build(cand_ref, workdir=workdir)
+    if not br_cand.ok or not br_cand.artifact:
+        raise RuntimeError(f"Cand build failed for {cand_ref}: {br_cand.log_tail}")
 
+    with PinnedExecutionContext(cpu_id=cpu_id, high_priority=True) as pin_ctx:
         canary_pre = CanaryBenchmark.run_reps(reps=canary_reps) if canary_reps > 0 else None
         results: List[Dict[str, Any]] = []
         for idx, bench in enumerate(benchmarks):

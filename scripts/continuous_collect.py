@@ -30,15 +30,15 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-import regressor  # noqa: E402
-from adapters.base import BaseAdapter  # noqa: E402
-from adapters.regex_adapter import RegexAdapter  # noqa: E402
-from core.bisect import validate_git_ref  # noqa: E402
-from core.canary import CanaryBenchmark  # noqa: E402
-from core.db import Database  # noqa: E402
-from core.report import _safe_md  # noqa: E402
-from core.series_detector import detect_series_changepoints_edivisive  # noqa: E402
-from core.session import find_session_break_indices, is_session_break  # noqa: E402
+import regressor
+from adapters.base import BaseAdapter
+from adapters.regex_adapter import RegexAdapter
+from core.bisect import validate_git_ref
+from core.canary import CanaryBenchmark
+from core.db import Database
+from core.report import _safe_md, load_project_noise_floor_multiplier, validate_project_name
+from core.series_detector import detect_series_changepoints_edivisive
+from core.session import find_session_break_indices, is_session_break
 
 DATASET_CANDIDATES = (
     "data/regex_continuous_history.json.gz",
@@ -64,7 +64,11 @@ def _dataset_latest_timestamp(path: Path) -> str:
         return ""
 
 
-def resolve_dataset_path(dataset_arg: str, root_dir: Path = ROOT_DIR) -> Optional[Path]:
+def resolve_dataset_path(
+    dataset_arg: str,
+    root_dir: Path = ROOT_DIR,
+    project: str = "regex",
+) -> Optional[Path]:
     """Resolve ``--dataset`` (`auto` picks newest available study archive, or explicit path)."""
     if dataset_arg and dataset_arg != "auto":
         p = Path(dataset_arg)
@@ -74,10 +78,20 @@ def resolve_dataset_path(dataset_arg: str, root_dir: Path = ROOT_DIR) -> Optiona
             raise FileNotFoundError(f"Dataset archive not found: {p}")
         return p
 
-    existing = [root_dir / rel for rel in DATASET_CANDIDATES if (root_dir / rel).exists()]
+    candidates = (
+        DATASET_CANDIDATES
+        if project == "regex"
+        else (
+            f"data/{project}_continuous_history.json.gz",
+            f"data/{project}_study3_history.json.gz",
+            f"data/{project}_study2_history.json.gz",
+            f"data/{project}_history.json.gz",
+        )
+    )
+    existing = [root_dir / rel for rel in candidates if (root_dir / rel).exists()]
     if not existing:
         return None
-    # Pick whichever archive ends at the newest commit date (breaking ties by DATASET_CANDIDATES order).
+    # Pick whichever archive ends at the newest commit date (breaking ties by candidate order).
     best_idx = max(range(len(existing)), key=lambda i: (_dataset_latest_timestamp(existing[i]), -i))
     return existing[best_idx]
 
@@ -294,13 +308,13 @@ def run_continuous_collection(
     root_dir: Path = ROOT_DIR,
 ) -> Dict[str, Any]:
     """Execute one incremental upstream collection + batch/changepoint detection + export cycle."""
-    regressor._validate_project_name(project)
+    validate_project_name(project)
     repo_dir = repo_dir if repo_dir.is_absolute() else (root_dir / repo_dir)
     db_path = db_path if db_path.is_absolute() else (root_dir / db_path)
     workdir = workdir if workdir.is_absolute() else (root_dir / workdir)
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    source_dataset = resolve_dataset_path(dataset_arg, root_dir=root_dir)
+    source_dataset = resolve_dataset_path(dataset_arg, root_dir=root_dir, project=project)
     known_shas: set[str] = set()
     dataset_last_sha: Optional[str] = None
     if source_dataset is not None:
@@ -319,7 +333,7 @@ def run_continuous_collection(
 
     db_commits = db.get_project_commits(proj_id)
     known_shas.update(c["sha"] for c in db_commits)
-    anchor_sha = since_sha or dataset_last_sha or (db_commits[-1]["sha"] if db_commits else None)
+    anchor_sha = since_sha or (db_commits[-1]["sha"] if db_commits else dataset_last_sha)
 
     adapter_obj = adapter or RegexAdapter(regex_repo_dir=str(repo_dir))
     configured_benches = regressor._project_benchmarks(db, proj_id, project)
@@ -376,69 +390,67 @@ def run_continuous_collection(
 
         started_utc = datetime.now(timezone.utc).isoformat()
         canary_pre = CanaryBenchmark.run_reps(reps=canary_reps) if canary_reps > 0 else None
-        br = adapter_obj.build(sha, workdir=workdir)
+        try:
+            br = adapter_obj.build(sha, workdir=workdir)
 
-        if not br.ok:
-            _upsert_commit(
+            if not br.ok:
+                _upsert_commit(
+                    item,
+                    build_ok=False,
+                    build_seconds=br.seconds,
+                    started_utc=started_utc,
+                    finished_utc=datetime.now(timezone.utc).isoformat(),
+                )
+                build_failed += 1
+                collected_entries.append({
+                    **item,
+                    "build_ok": False,
+                    "build_seconds": br.seconds,
+                    "canary_status": "NOT_RECORDED",
+                    "log_tail": br.log_tail,
+                })
+                known_shas.add(sha)
+                continue
+
+            runs_map: Dict[str, List[float]] = {}
+            for bench in benchmarks:
+                b_meds: List[float] = []
+                for _rep_idx in range(1, reps + 1):
+                    samples = adapter_obj.run(
+                        bench,
+                        iters=iters,
+                        warmup=warmup,
+                        inject_ns=0,
+                        artifact=br.artifact,
+                    )
+                    b_meds.append(float(np.median(samples)))
+                runs_map[bench] = b_meds
+
+            cid = _upsert_commit(
                 item,
-                build_ok=False,
+                build_ok=True,
                 build_seconds=br.seconds,
                 started_utc=started_utc,
                 finished_utc=datetime.now(timezone.utc).isoformat(),
             )
-            if cleanup_worktrees:
-                _cleanup_commit_worktree(repo_dir, workdir, sha)
-            build_failed += 1
+            db.replace_commit_runs(cid, runs_map)
+
+            canary_status = "NOT_RECORDED"
+            if canary_pre is not None:
+                drift = CanaryBenchmark.evaluate_drift(canary_pre, CanaryBenchmark.run_reps(reps=canary_reps))
+                canary_status = drift["status"]
+
+            profiled += 1
+            known_shas.add(sha)
             collected_entries.append({
                 **item,
-                "build_ok": False,
+                "build_ok": True,
                 "build_seconds": br.seconds,
-                "canary_status": "NOT_RECORDED",
-                "log_tail": br.log_tail,
+                "canary_status": canary_status,
             })
-            known_shas.add(sha)
-            continue
-
-        cid = _upsert_commit(item, build_ok=True, build_seconds=br.seconds, started_utc=started_utc)
-
-        bulk_rows = []
-        for bench in benchmarks:
-            for rep_idx in range(1, reps + 1):
-                samples = adapter_obj.run(
-                    bench,
-                    iters=iters,
-                    warmup=warmup,
-                    inject_ns=0,
-                    artifact=br.artifact,
-                )
-                med = float(np.median(samples))
-                bulk_rows.append((cid, bench, rep_idx, "", med))
-        db.insert_runs_bulk(bulk_rows)
-
-        _upsert_commit(
-            item,
-            build_ok=True,
-            build_seconds=br.seconds,
-            started_utc=started_utc,
-            finished_utc=datetime.now(timezone.utc).isoformat(),
-        )
-
-        canary_status = "NOT_RECORDED"
-        if canary_pre is not None:
-            drift = CanaryBenchmark.evaluate_drift(canary_pre, CanaryBenchmark.run_reps(reps=canary_reps))
-            canary_status = drift["status"]
-
-        if cleanup_worktrees:
-            _cleanup_commit_worktree(repo_dir, workdir, sha)
-
-        profiled += 1
-        known_shas.add(sha)
-        collected_entries.append({
-            **item,
-            "build_ok": True,
-            "build_seconds": br.seconds,
-            "canary_status": canary_status,
-        })
+        finally:
+            if cleanup_worktrees:
+                _cleanup_commit_worktree(repo_dir, workdir, sha)
 
     all_commits = db.get_project_commits(proj_id)
     if len(all_commits) >= 2:
@@ -458,18 +470,19 @@ def run_continuous_collection(
 
     changepoints: List[Dict[str, Any]] = []
     if len(all_commits) >= 6:
-        shas_all = [c["short_sha"] for c in all_commits]
-        known_breaks = find_session_break_indices(all_commits)
-        nf_mult = regressor._project_noise_floor_multiplier(project)
+        nf_mult = load_project_noise_floor_multiplier(project)
         runs_by = db.get_project_runs(proj_id)
         for bench in benchmarks:
-            series = [runs_by.get((c["id"], bench), []) for c in all_commits]
-            if all(len(r) >= 1 for r in series):
+            valid_commits = [c for c in all_commits if runs_by.get((c["id"], bench))]
+            if len(valid_commits) >= 6:
+                shas_valid = [c["short_sha"] for c in valid_commits]
+                breaks_valid = find_session_break_indices(valid_commits)
+                series_valid = [runs_by[(c["id"], bench)] for c in valid_commits]
                 for cp in detect_series_changepoints_edivisive(
-                    shas_all,
-                    series,
+                    shas_valid,
+                    series_valid,
                     significance_alpha=0.05,
-                    known_breaks=known_breaks,
+                    known_breaks=breaks_valid,
                     noise_floor_multiplier=nf_mult,
                 ):
                     changepoints.append({"benchmark": bench, **cp})

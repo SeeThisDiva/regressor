@@ -33,6 +33,9 @@ def rolling_baseline_compare(
     """
     if window_k < 1:
         raise ValueError("window_k must be >= 1")
+    cand_arr = np.asarray(cand_runs, dtype=np.float64)
+    if cand_arr.ndim != 1 or len(cand_arr) == 0 or not np.all(np.isfinite(cand_arr)):
+        raise ValueError("cand_runs must be a non-empty finite 1-D sequence")
     non_empty = [r for r in history_runs if len(r) > 0]
     if not non_empty:
         raise ValueError("history_runs must contain at least 1 historical commit.")
@@ -42,7 +45,7 @@ def rolling_baseline_compare(
 
     res = compare_distributions(
         np.asarray(pooled_base, dtype=np.float64),
-        np.asarray(cand_runs, dtype=np.float64),
+        cand_arr,
         alpha=alpha,
         noise_floor_multiplier=noise_floor_multiplier,
         adjust_autocorr=adjust_autocorr,
@@ -53,14 +56,16 @@ def rolling_baseline_compare(
     return res
 
 
-def energy_distance_1d(a: np.ndarray, b: np.ndarray) -> float:
+def energy_distance_1d(a: Sequence[float] | np.ndarray, b: Sequence[float] | np.ndarray) -> float:
     """Compute 1D energy distance: ``2*E|X - Y| - E|X - X'| - E|Y - Y'|``."""
-    if len(a) == 0 or len(b) == 0:
+    a_arr = np.asarray(a, dtype=np.float64)
+    b_arr = np.asarray(b, dtype=np.float64)
+    if len(a_arr) == 0 or len(b_arr) == 0:
         return 0.0
 
-    diff_ab = np.abs(a[:, None] - b[None, :]).mean()
-    diff_aa = np.abs(a[:, None] - a[None, :]).mean()
-    diff_bb = np.abs(b[:, None] - b[None, :]).mean()
+    diff_ab = np.abs(a_arr[:, None] - b_arr[None, :]).mean()
+    diff_aa = np.abs(a_arr[:, None] - a_arr[None, :]).mean()
+    diff_bb = np.abs(b_arr[:, None] - b_arr[None, :]).mean()
     return float(2.0 * diff_ab - diff_aa - diff_bb)
 
 
@@ -72,21 +77,20 @@ def _pairwise_abs(x: np.ndarray) -> np.ndarray:
 def _split_stats(dist: np.ndarray, min_cluster: int) -> np.ndarray:
     """Weighted energy statistic for every admissible split tau of one ordered sample.
 
-    ``dist`` is the n x n matrix ``|x_i - x_j|`` in series order. Using a 2-D cumulative
-    sum computes all splits in O(n^2) total rather than O(n^2) per split. The statistic
-    matches ``energy_distance_1d`` (V-statistic including the zero diagonal) scaled by
-    ``n1 * n2 / (n1 + n2)``. Entry ``k`` corresponds to ``tau = min_cluster + k``.
+    ``dist`` is the n x n matrix ``|x_i - x_j|`` in series order. Using direct forward
+    and reverse 2-D cumulative sums avoids catastrophic cancellation when an extreme
+    outlier sits on one side of a split. Entry ``k`` corresponds to ``tau = min_cluster + k``.
     """
     n = dist.shape[0]
     integral = dist.cumsum(axis=0).cumsum(axis=1)
-    total = integral[n - 1, n - 1]
+    rev_integral = dist[::-1, ::-1].cumsum(axis=0).cumsum(axis=1)
+    upper_right = dist[:, ::-1].cumsum(axis=0).cumsum(axis=1)
     out = []
     for tau in range(min_cluster, n - min_cluster + 1):
         n1, n2 = tau, n - tau
         aa = integral[tau - 1, tau - 1]
-        left_rows = integral[tau - 1, n - 1]  # rows [0, tau) x all columns
-        ab = left_rows - aa                    # rows [0, tau) x cols [tau, n)
-        bb = total - 2.0 * left_rows + aa      # rows/cols [tau, n)
+        bb = rev_integral[n2 - 1, n2 - 1]
+        ab = upper_right[tau - 1, n2 - 1]
         edist = 2.0 * ab / (n1 * n2) - aa / (n1 * n1) - bb / (n2 * n2)
         out.append((n1 * n2 / (n1 + n2)) * edist)
     return np.asarray(out)
@@ -156,6 +160,12 @@ def detect_series_changepoints_edivisive(
         The permutation null assumes commit medians within a stationary segment are
         exchangeable (no slow monotonic drift).
     """
+    if len(commit_shas) != len(series_runs):
+        raise ValueError("commit_shas and series_runs must have the same length")
+    for idx, r in enumerate(series_runs):
+        arr = np.asarray(r, dtype=np.float64)
+        if arr.ndim != 1 or arr.size == 0 or not np.all(np.isfinite(arr)):
+            raise ValueError(f"series_runs[{idx}] must be a non-empty finite 1-D sequence")
     t_len = len(commit_shas)
     if t_len < 2 * min_cluster_size:
         return []

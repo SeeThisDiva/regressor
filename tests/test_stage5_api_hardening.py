@@ -276,7 +276,11 @@ def test_docs_invariants_and_cli_commands_match_codebase(tmp_path: Path, monkeyp
             assert regressor.main() == 0
         else:
             called = []
-            monkeypatch.setattr(regressor, f"cmd_{subcmd.replace('-', '_')}", lambda args: (called.append(args), 0)[1])
+            monkeypatch.setattr(
+                regressor,
+                f"cmd_{subcmd.replace('-', '_')}",
+                lambda args, _called=called: (_called.append(args), 0)[1],
+            )
             assert regressor.main() == 0, f"Parser rejected command in {md_name}: {cmd}"
             assert len(called) == 1
 

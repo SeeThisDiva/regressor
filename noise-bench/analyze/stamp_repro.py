@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -22,6 +23,13 @@ def _rust_escape(raw: str) -> str:
     )
 
 
+def _safe_raw_delimiter(pattern: str) -> str:
+    """Reject patterns containing `\"#` which would terminate `r#\"...\"#` in Rust source."""
+    if '"#' in pattern:
+        raise ValueError("pattern cannot contain '\"#' for r#\"...\"# raw string stamping")
+    return pattern
+
+
 def stamp_repro(
     out_dir: Path,
     base_sha: str,
@@ -33,6 +41,11 @@ def stamp_repro(
     mode: str,
 ) -> Path:
     """Copy `repro-template` to `out_dir` and substitute target revision and workload parameters."""
+    if haystack_repeat < 1:
+        raise ValueError("haystack_repeat must be >= 1")
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+    _safe_raw_delimiter(pattern)
     if not TEMPLATE_DIR.is_dir():
         raise FileNotFoundError(f"Repro template not found: {TEMPLATE_DIR}")
     shutil.copytree(TEMPLATE_DIR, out_dir, dirs_exist_ok=True)
@@ -46,11 +59,11 @@ def stamp_repro(
         "__BATCH_SIZE__": str(batch_size),
         "__BENCH_MODE__": mode,
     }
+    token_re = re.compile("|".join(re.escape(k) for k in replacements))
     for rel in ("base/Cargo.toml", "cand/Cargo.toml", "src/main.rs"):
         target = out_dir / rel
         text = target.read_text(encoding="utf-8")
-        for key, val in replacements.items():
-            text = text.replace(key, val)
+        text = token_re.sub(lambda m: replacements[m.group(0)], text)
         target.write_text(text, encoding="utf-8")
 
     readme = out_dir / "README.md"
@@ -79,6 +92,8 @@ def main() -> int:
         help="Benchmark mode (default: find_iter)",
     )
     args = ap.parse_args()
+    if args.repeat < 1 or args.batch < 1:
+        ap.error("--repeat and --batch must be >= 1")
 
     out = stamp_repro(
         Path(args.out),

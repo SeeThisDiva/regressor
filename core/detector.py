@@ -10,6 +10,7 @@ Statistical change-point detection engine for performance regression testing.
 - Optional moving-block bootstrap p-value and canary environment cross-reference.
 """
 
+import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -22,6 +23,8 @@ NumericArray = Union[Sequence[float], np.ndarray]
 def sample_std(values: NumericArray) -> float:
     """Return the Bessel-corrected (ddof=1) sample standard deviation, or 0.0 if len <= 1."""
     arr = np.asarray(values, dtype=np.float64)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("values must be finite")
     if len(arr) <= 1:
         return 0.0
     return float(np.std(arr, ddof=1))
@@ -30,6 +33,8 @@ def sample_std(values: NumericArray) -> float:
 def sample_cv(values: NumericArray) -> float:
     """Return the sample coefficient of variation (std / mean) as a fraction, or 0.0."""
     arr = np.asarray(values, dtype=np.float64)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("values must be finite")
     if len(arr) <= 1:
         return 0.0
     mean = float(np.mean(arr))
@@ -43,13 +48,15 @@ def summarize_distribution(values: NumericArray, bins: int = 10) -> Dict[str, An
     arr = np.asarray(values, dtype=np.float64)
     if len(arr) == 0:
         raise ValueError("Cannot summarize an empty sample sequence")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Cannot summarize non-finite sample values")
 
     mean = float(np.mean(arr))
     std = sample_std(arr)
     cv = sample_cv(arr)
     hist, edges = np.histogram(arr, bins=bins)
     return {
-        "rep_count": int(len(arr)),
+        "rep_count": len(arr),
         "rep_medians": [round(float(x), 1) for x in arr],
         "median_ns": round(float(np.median(arr)), 1),
         "mean_ns": round(mean, 1),
@@ -68,28 +75,34 @@ def summarize_distribution(values: NumericArray, bins: int = 10) -> Dict[str, An
     }
 
 
-def hodges_lehmann(a: np.ndarray, b: np.ndarray, max_n: int = 1000, seed: int = 0) -> float:
+def hodges_lehmann(a: NumericArray, b: NumericArray, max_n: int = 1000, seed: int = 0) -> float:
     """Median of all pairwise differences ``b_j - a_i`` (subsampled if N > ``max_n``)."""
+    a_arr = np.asarray(a, dtype=np.float64)
+    b_arr = np.asarray(b, dtype=np.float64)
+    if len(a_arr) == 0 or len(b_arr) == 0:
+        raise ValueError("hodges_lehmann requires non-empty sequences")
     rng = np.random.default_rng(seed)
-    if len(a) > max_n:
-        a = rng.choice(a, size=max_n, replace=False)
-    if len(b) > max_n:
-        b = rng.choice(b, size=max_n, replace=False)
-    diffs = b[:, None] - a[None, :]
+    if len(a_arr) > max_n:
+        a_arr = rng.choice(a_arr, size=max_n, replace=False)
+    if len(b_arr) > max_n:
+        b_arr = rng.choice(b_arr, size=max_n, replace=False)
+    diffs = b_arr[:, None] - a_arr[None, :]
     return float(np.median(diffs))
 
 
-def order_trend(x: np.ndarray) -> Dict[str, Any]:
+def order_trend(x: NumericArray) -> Dict[str, Any]:
     """Spearman correlation of run order vs value.
 
     A strong trend indicates runs are not exchangeable (e.g., thermal ramp or
     co-tenant arrival), which makes Mann-Whitney p-values optimistic. Diagnostic
     only: it never changes a verdict directly.
     """
-    x = np.asarray(x, dtype=np.float64)
-    if len(x) < 8 or np.ptp(x) == 0:
+    x_arr = np.asarray(x, dtype=np.float64)
+    if not np.all(np.isfinite(x_arr)):
+        raise ValueError("order_trend requires finite values")
+    if len(x_arr) < 8 or np.ptp(x_arr) == 0:
         return {"rho": None, "p": None}
-    rho, p = stats.spearmanr(np.arange(len(x)), x)
+    rho, p = stats.spearmanr(np.arange(len(x_arr)), x_arr)
     return {"rho": round(float(rho), 3), "p": float(p)}
 
 
@@ -152,6 +165,10 @@ def block_bootstrap_p_value(
     """
     a = np.asarray(baseline, dtype=np.float64)
     b = np.asarray(candidate, dtype=np.float64)
+    if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+        raise ValueError("block_bootstrap_p_value requires finite values")
+    if n_boot < 1:
+        raise ValueError("n_boot must be >= 1")
     na, nb = len(a), len(b)
     if na < 4 or nb < 4:
         return 1.0
@@ -160,7 +177,7 @@ def block_bootstrap_p_value(
         return 1.0
 
     if block_len <= 0:
-        block_len = max(2, int(round(max(na, nb) ** (1.0 / 3.0))))
+        block_len = max(2, round(max(na, nb) ** (1.0 / 3.0)))
 
     pooled_blocks = (a - np.median(a), b - np.median(b))
     rng = np.random.default_rng(seed)
@@ -221,12 +238,19 @@ def compare_distributions(
     """
     baseline = np.asarray(baseline, dtype=np.float64)
     candidate = np.asarray(candidate, dtype=np.float64)
+    if baseline.ndim != 1 or candidate.ndim != 1 or len(baseline) == 0 or len(candidate) == 0:
+        raise ValueError("baseline and candidate must be non-empty 1-D sequences")
+    if not (np.all(np.isfinite(baseline)) and np.all(np.isfinite(candidate))):
+        raise ValueError("baseline and candidate values must be finite")
     baseline_median = float(np.median(baseline))
+    candidate_median = float(np.median(candidate))
+    if baseline_median <= 0.0 or candidate_median <= 0.0:
+        raise ValueError("baseline and candidate medians must be strictly positive (> 0)")
     baseline_cv = sample_cv(baseline)
 
     _, mw_p_value = stats.mannwhitneyu(candidate, baseline, alternative="two-sided")
     shift_abs = hodges_lehmann(baseline, candidate)
-    shift_pct = (100.0 * shift_abs / baseline_median) if baseline_median > 0 else 0.0
+    shift_pct = 100.0 * shift_abs / baseline_median
 
     base_trend = order_trend(baseline)
     cand_trend = order_trend(candidate)
@@ -329,15 +353,27 @@ def bh_fdr_correct(
     if m == 0:
         return comparisons
 
+    for idx, comp in enumerate(comparisons):
+        raw_p = comp["p_value"]
+        if isinstance(raw_p, bool) or not isinstance(raw_p, (int, float, np.floating)):
+            raise ValueError(f"comparisons[{idx}]['p_value'] must be numeric (got {raw_p!r})")
+        p_val = float(raw_p)
+        if math.isinf(p_val) or (not math.isnan(p_val) and (p_val < 0.0 or p_val > 1.0)):
+            raise ValueError(f"comparisons[{idx}]['p_value'] must be in [0, 1] or NaN (got {raw_p!r})")
+
     level = alpha if method == "bh" else alpha / sum(1.0 / i for i in range(1, m + 1))
 
-    order = sorted(range(m), key=lambda i: comparisons[i]["p_value"])
+    # Keep Timsort order matching Study 3 zero-variance identical-run NaN comparisons under SciPy >=1.18,
+    # while skipping NaN values during threshold updates and marking NaN entries non-significant.
+    order = sorted(range(m), key=lambda i: float(comparisons[i]["p_value"]))
     threshold_rank = 0
     for rank, idx in enumerate(order, start=1):
-        if comparisons[idx]["p_value"] <= (rank / m) * level:
+        p_i = float(comparisons[idx]["p_value"])
+        if not math.isnan(p_i) and p_i <= (rank / m) * level:
             threshold_rank = rank
 
     for rank, idx in enumerate(order, start=1):
-        comparisons[idx]["fdr_significant"] = rank <= threshold_rank
+        p_i = float(comparisons[idx]["p_value"])
+        comparisons[idx]["fdr_significant"] = (not math.isnan(p_i)) and (rank <= threshold_rank)
 
     return comparisons

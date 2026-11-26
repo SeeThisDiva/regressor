@@ -10,7 +10,6 @@
   :root {
     --bg: #14120F;
     --bg-panel: #1A1712;
-    --bg-card: #171410;
     --hairline: #332E26;
     --hairline-light: #4A4237;
     --text: #EDE8DF;
@@ -381,7 +380,7 @@
     <div class="panel-desc" id="flame-section-desc">Flamegraph SVGs discovered in assets/flamegraphs/. Click any tab or link from a flagged transition to inspect it here.</div>
     <div class="flame-tabs" id="flame-tabs"></div>
     <div class="flame-container">
-      <iframe class="flame-frame" id="flame-iframe" src="/flamegraphs/flamegraph_diff.svg" title="Differential flamegraph"></iframe>
+      <iframe class="flame-frame" id="flame-iframe" title="Differential flamegraph"></iframe>
       <div class="flame-caption" id="flame-caption-text">
         <span><b>Differential profile:</b> red = more sampled time in the candidate, blue = less.</span>
       </div>
@@ -792,8 +791,10 @@ async function switchStudy(studyId) {
 function updateFlameSectionVisibility() {
   const flameSection = $("flamegraph-section");
   if (!flameSection) return;
-  const fgs = (summaryData && summaryData.available_flamegraphs) || availableFlamegraphs;
-  if (currentProject === "regex" && fgs.length > 0) {
+  const fgs = (summaryData && Array.isArray(summaryData.available_flamegraphs) && summaryData.available_flamegraphs.length > 0)
+    ? summaryData.available_flamegraphs
+    : (currentProject === "regex" ? availableFlamegraphs : []);
+  if (fgs.length > 0) {
     flameSection.style.display = "block";
     renderFlamegraphTabs(fgs);
   } else {
@@ -810,7 +811,10 @@ async function switchProject(name) {
   await loadProjectData(name);
 }
 
+let loadProjectSeq = 0;
+
 async function loadProjectData(proj) {
+  const seq = ++loadProjectSeq;
   const encoded = encodeURIComponent(proj);
   const qs = studyQuery("?");
   try {
@@ -819,6 +823,7 @@ async function loadProjectData(proj) {
       fetchJson(`/api/projects/${encoded}/comparisons${qs}`),
       fetchJson(`/api/projects/${encoded}/summary${qs}`),
     ]);
+    if (seq !== loadProjectSeq) return;
     seriesData = series;
     projectComparisons = comparisons;
     summaryData = summary;
@@ -830,6 +835,7 @@ async function loadProjectData(proj) {
     renderComparisonsLog();
     populateCompareDropdowns();
   } catch (err) {
+    if (seq !== loadProjectSeq) return;
     console.error("Error loading project data:", err);
     $("small-multiples-grid").replaceChildren(
       el("div", { className: "empty-state", text: `Failed to load telemetry for '${proj}': ${err.message}` })
@@ -1527,12 +1533,16 @@ function renderModalBenchmark(benchName) {
   );
 }
 
+let drillModalSeq = 0;
+
 async function openDrillModal(sha, preferredBench = null) {
+  const seq = ++drillModalSeq;
   try {
     const studySuffix = studyQuery("&");
     const data = await fetchJson(
       `/api/commits/${encodeURIComponent(sha)}/distribution?project=${encodeURIComponent(currentProject)}${studySuffix}`
     );
+    if (seq !== drillModalSeq) return;
     modalDistributionData = data;
 
     $("m-sha").textContent = `${data.commit.short_sha} (${data.commit.sha})`;
@@ -1552,10 +1562,18 @@ async function openDrillModal(sha, preferredBench = null) {
     populateSelect(benchSel, benchNames.map((bn) => ({ value: bn, label: bn })), activeBench);
     if (activeBench) {
       renderModalBenchmark(activeBench);
+    } else {
+      if (modalChart) {
+        modalChart.destroy();
+        modalChart = null;
+      }
+      $("m-rep-header").textContent = "Run medians";
+      $("m-rep-grid").replaceChildren(el("div", { className: "empty-state", text: "No benchmark runs recorded for this commit." }));
     }
 
     $("drill-modal").style.display = "flex";
   } catch (err) {
+    if (seq !== drillModalSeq) return;
     console.error("Failed to load commit distribution:", err);
   }
 }

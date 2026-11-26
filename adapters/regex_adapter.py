@@ -9,6 +9,7 @@ produce misleading results that still look real.
 
 import os
 import platform
+import re
 import shutil
 import subprocess
 import time
@@ -20,6 +21,8 @@ from adapters.base import ROOT_DIR, BaseAdapter
 from core.bisect import validate_git_ref
 from core.models import BuildResult
 from core.samples import parse_samples
+
+_SAFE_BENCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 
 _BENCHMARKS = (
     "find_iter_userid",
@@ -135,8 +138,12 @@ class RegexAdapter(BaseAdapter):
         env: Optional[Dict[str, str]] = None,
         timeout: int = 1800,
     ) -> Tuple[int, str]:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env, timeout=timeout)
-        return p.returncode, p.stdout + p.stderr
+        try:
+            p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env, timeout=timeout)
+            return p.returncode, p.stdout + p.stderr
+        except subprocess.TimeoutExpired as exc:
+            out = (exc.stdout or "") + (exc.stderr or "")
+            return 124, f"Command timed out after {timeout}s: {' '.join(cmd)}\n{out}"
 
     @staticmethod
     def _elapsed_seconds(t0: float) -> float:
@@ -201,27 +208,41 @@ class RegexAdapter(BaseAdapter):
         root = Path(workdir).resolve() / sha.strip()[:12]
         src = root / "regex"
         bench = root / "noise-bench"
-        if not src.exists():
+        created_wt = False
+        if not (src / ".git").exists():
+            if src.exists():
+                shutil.rmtree(src, ignore_errors=True)
             self._sh(["git", "worktree", "prune"], self.regex_repo_dir)
             rc, out = self._sh(["git", "worktree", "add", "--force", "--detach", str(src), sha.strip()], self.regex_repo_dir)
             if rc != 0:
                 return BuildResult(ok=False, seconds=self._elapsed_seconds(t0), log_tail=out[-2000:])
+            created_wt = True
 
-        bench.mkdir(parents=True, exist_ok=True)
-        cargo_changed = _sync_file_if_changed(self.noise_bench_dir / "Cargo.toml", bench / "Cargo.toml")
-        # Pin the same Cargo.lock across commits so transitive crate resolution stays identical,
-        # refreshing it only if Cargo.toml itself changed (e.g., new dependencies added).
-        lock = self.noise_bench_dir / "Cargo.lock"
-        if lock.exists() and (cargo_changed or not (bench / "Cargo.lock").exists()):
-            shutil.copy2(lock, bench / "Cargo.lock")
-        _sync_tree(self.noise_bench_dir / "src", bench / "src")
-        haystacks_dir = self.noise_bench_dir / "haystacks"
-        if haystacks_dir.is_dir():
-            _sync_tree(haystacks_dir, bench / "haystacks")
+        try:
+            bench.mkdir(parents=True, exist_ok=True)
+            cargo_changed = _sync_file_if_changed(self.noise_bench_dir / "Cargo.toml", bench / "Cargo.toml")
+            # Pin the same Cargo.lock across commits so transitive crate resolution stays identical,
+            # refreshing it only if Cargo.toml itself changed (e.g., new dependencies added).
+            lock = self.noise_bench_dir / "Cargo.lock"
+            if lock.exists() and (cargo_changed or not (bench / "Cargo.lock").exists()):
+                shutil.copy2(lock, bench / "Cargo.lock")
+            _sync_tree(self.noise_bench_dir / "src", bench / "src")
+            haystacks_dir = self.noise_bench_dir / "haystacks"
+            if haystacks_dir.is_dir():
+                _sync_tree(haystacks_dir, bench / "haystacks")
 
-        env = dict(os.environ, CARGO_TARGET_DIR=str(root / "target"))
-        artifact = str(root / "target" / "release" / self.bin_name)
-        return self._run_cargo_build(bench, artifact, t0, env=env)
+            env = dict(os.environ, CARGO_TARGET_DIR=str(root / "target"))
+            artifact = str(root / "target" / "release" / self.bin_name)
+            res = self._run_cargo_build(bench, artifact, t0, env=env)
+        except Exception:
+            if created_wt:
+                self._sh(["git", "worktree", "remove", "--force", str(src)], self.regex_repo_dir)
+                shutil.rmtree(root, ignore_errors=True)
+            raise
+        if not res.ok and created_wt:
+            self._sh(["git", "worktree", "remove", "--force", str(src)], self.regex_repo_dir)
+            shutil.rmtree(root, ignore_errors=True)
+        return res
 
     def build(self, commit_ref: str, workdir: Optional[Path] = None) -> BuildResult:
         """Build `noise-bench` for `commit_ref`, isolated in `workdir` if provided."""
@@ -242,6 +263,10 @@ class RegexAdapter(BaseAdapter):
         artifact: Optional[str] = None,
     ) -> List[float]:
         """Run one repetition of `noise-bench` and return per-iteration timings in ns."""
+        if not bench_name or not _SAFE_BENCH_NAME_RE.match(bench_name):
+            raise ValueError(f"Invalid benchmark name: {bench_name!r}")
+        if iters < 1 or warmup < 0 or inject_ns < 0:
+            raise ValueError(f"Invalid run counts: iters={iters}, warmup={warmup}, inject_ns={inject_ns}")
         binary = Path(artifact) if artifact else self.bin_path
         if not binary.exists():
             raise FileNotFoundError(
@@ -251,5 +276,6 @@ class RegexAdapter(BaseAdapter):
         cmd = [str(binary), bench_name, str(iters), str(warmup), str(inject_ns), "--format=raw"]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if res.returncode != 0:
-            raise RuntimeError(f"Regex benchmark {bench_name} failed: {res.stderr}")
+            detail = (res.stderr or res.stdout).strip()
+            raise RuntimeError(f"Regex benchmark {bench_name} failed: {detail}")
         return parse_samples(res.stdout, expected=iters, source=f"{binary.name} {bench_name}")

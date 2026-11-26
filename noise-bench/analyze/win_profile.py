@@ -81,7 +81,6 @@ _NM_LINE_RE = re.compile(r"^([0-9a-fA-F]+)\s+([tTrRdDbBwWiI])\s+(.+)$")
 _HDR_MARKER_RE = re.compile(r"^((?:[|]\s+)*)[|/]-+\s+(.+?)\s*$")
 _CALL_TARGET_RE = re.compile(r"\bcallq?\s+0x([0-9a-f]+)(?:\s+<([^>]+)>)?")
 _RSP_MEM_RE = re.compile(r"\(%rsp\)")
-_JCC_BRANCH_RE = re.compile(r"\bj[a-z]+\s+0x([0-9a-f]+)")
 
 MAX_MODULE_CACHE_BYTES = 16 * 1024 * 1024
 
@@ -358,7 +357,7 @@ class PEUnwindTable:
                     return False
                 slot = struct.unpack_from("<H", self.data, coff + 2)[0] * 8
                 if active and info < 16:
-                    base_ptr = regs[frame_reg] if (0 < frame_reg < 16) else regs[4]
+                    base_ptr = (regs[frame_reg] - frame_off) if (0 < frame_reg < 16) else regs[4]
                     val = read_u64(base_ptr + slot)
                     if val is not None:
                         regs[info] = val
@@ -368,7 +367,7 @@ class PEUnwindTable:
                     return False
                 slot = struct.unpack_from("<I", self.data, coff + 2)[0]
                 if active and info < 16:
-                    base_ptr = regs[frame_reg] if (0 < frame_reg < 16) else regs[4]
+                    base_ptr = (regs[frame_reg] - frame_off) if (0 < frame_reg < 16) else regs[4]
                     val = read_u64(base_ptr + slot)
                     if val is not None:
                         regs[info] = val
@@ -457,10 +456,10 @@ def parse_inline_objdump(lines: Sequence[str], root_symbol: str) -> List[Dict[st
         if len(line) > col_start and re.fullmatch(r"[\s|^v]*", line[col_start:]):
             marker_tail = line[col_start:]
         else:
-            m_tail = re.search(r"\s([|^v](?:\s+[|^v])*)\s*$", line)
+            m_tail = re.search(r"\S(\s+[|^v](?:\s+[|^v])*)\s*$", line)
             if m_tail:
-                # Instruction text pushed bars right; slot 0 starts at m_tail.start(1).
-                marker_tail = m_tail.group(1)
+                # Preserve inactive leading slot spaces after the single separator space.
+                marker_tail = m_tail.group(1)[1:]
 
         if marker_tail:
             for slot in sorted(open_slots):
@@ -471,12 +470,13 @@ def parse_inline_objdump(lines: Sequence[str], root_symbol: str) -> List[Dict[st
                         active_slots.append(slot)
                     if ch == "v":
                         closing_slots.append(slot)
-            # Handle 1-instruction scopes marked only by `^` on a single slot.
-            # When the next instruction has no marker for that slot, we still
-            # close slots that didn't appear if they weren't active on the line.
-        elif open_slots:
-            # Long instruction line whose inline bar was omitted or truncated: keep current slots.
-            pass
+                    elif ch not in ("^", "|"):
+                        closing_slots.append(slot)
+                else:
+                    closing_slots.append(slot)
+        elif open_slots and len(line) < col_start:
+            # Short line with no bar markers at all closes any lingering 1-insn `^` scopes.
+            closing_slots.extend(sorted(open_slots))
 
         stack = [root_symbol]
         for slot in active_slots:
@@ -507,7 +507,6 @@ class SymbolResolver:
         self.pe = PEUnwindTable(self.exe_path.read_bytes(), mapped=False)
         self.sym_addrs: List[int] = []
         self.sym_names: List[str] = []
-        self.sym_ranges: Dict[str, Tuple[int, int]] = {}
         self._func_insns: Dict[int, Tuple[List[int], List[List[str]]]] = {}
         self._func_records: Dict[int, List[Dict[str, Any]]] = {}
         self._load_symbols()
@@ -594,11 +593,6 @@ class SymbolResolver:
         ordered = sorted(seen_addr.items())
         self.sym_addrs = [a for a, _ in ordered]
         self.sym_names = [n for _, n in ordered]
-
-        for i, (start_addr, name) in enumerate(ordered):
-            end_addr = ordered[i + 1][0] if i + 1 < len(ordered) else start_addr + 0x1000
-            if end_addr > start_addr:
-                self.sym_ranges.setdefault(name, (start_addr, end_addr))
 
     def find_symbol_interval(self, addr: int) -> Optional[Tuple[int, int, str]]:
         """Return `(start_va, end_va, demangled_name)` containing `addr`, or None."""
@@ -717,7 +711,23 @@ def _win32_sample_child(
         ctypes.c_size_t,
         ctypes.POINTER(ctypes.c_size_t),
     ]
+    k32.CloseHandle.restype = wt.BOOL
     k32.CloseHandle.argtypes = [wt.HANDLE]
+    k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    k32.Thread32First.restype = wt.BOOL
+    k32.Thread32First.argtypes = [wt.HANDLE, ctypes.c_void_p]
+    k32.Thread32Next.restype = wt.BOOL
+    k32.Thread32Next.argtypes = [wt.HANDLE, ctypes.c_void_p]
+    k32.Module32FirstW.restype = wt.BOOL
+    k32.Module32FirstW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+    k32.Module32NextW.restype = wt.BOOL
+    k32.Module32NextW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+    winmm.timeBeginPeriod.restype = ctypes.c_uint
+    winmm.timeBeginPeriod.argtypes = [ctypes.c_uint]
+    winmm.timeEndPeriod.restype = ctypes.c_uint
+    winmm.timeEndPeriod.argtypes = [ctypes.c_uint]
+    invalid_handle = wt.HANDLE(-1).value
 
     creation_flags = 0x00000080 if high_priority else 0  # HIGH_PRIORITY_CLASS
     proc = subprocess.Popen(
@@ -736,7 +746,7 @@ def _win32_sample_child(
     main_tid = None
     for _ in range(50):
         snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
-        if snap and snap != -1:
+        if snap and snap != invalid_handle:
             te = THREADENTRY32()
             te.dwSize = ctypes.sizeof(THREADENTRY32)
             if k32.Thread32First(snap, ctypes.byref(te)):
@@ -770,7 +780,7 @@ def _win32_sample_child(
     modules: List[Tuple[int, int, str, str]] = []
     for _ in range(25):
         snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, proc.pid)
-        if snap and snap != -1:
+        if snap and snap != invalid_handle:
             me = MODULEENTRY32W()
             me.dwSize = ctypes.sizeof(MODULEENTRY32W)
             if k32.Module32FirstW(snap, ctypes.byref(me)):
@@ -835,7 +845,7 @@ def _win32_sample_child(
             # Refresh module list once if only partial modules were visible at startup.
             if len(modules) <= 2 and proc.poll() is None:
                 snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, proc.pid)
-                if snap and snap != -1:
+                if snap and snap != invalid_handle:
                     me = MODULEENTRY32W()
                     me.dwSize = ctypes.sizeof(MODULEENTRY32W)
                     new_mods = []

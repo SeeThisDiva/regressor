@@ -110,6 +110,11 @@ def generate_diff_svg(stacks_a, total_a, stacks_b, total_b, title="Differential 
     max_depth = 0
     boxes = []
 
+    def _node_mass(u):
+        base_share = (u["base_samples"] / total_a) if total_a > 0 else 0.0
+        cand_share = (u["cand_samples"] / total_b) if total_b > 0 else 0.0
+        return base_share + cand_share
+
     def layout_node(node, depth, x, width):
         nonlocal max_depth
         if depth > max_depth:
@@ -134,9 +139,10 @@ def generate_diff_svg(stacks_a, total_a, stacks_b, total_b, title="Differential 
             })
 
         curr_x = x
-        children = sorted(node["children"].values(), key=lambda c: c["cand_samples"], reverse=True)
+        parent_mass = _node_mass(node)
+        children = sorted(node["children"].values(), key=_node_mass, reverse=True)
         for child_node in children:
-            child_weight = (child_node["cand_samples"] / node["cand_samples"]) if node["cand_samples"] > 0 else 0
+            child_weight = (_node_mass(child_node) / parent_mass) if parent_mass > 0 else 0.0
             child_w = width * child_weight
             if child_w >= 0.5:
                 layout_node(child_node, depth + 1, curr_x, child_w)
@@ -155,14 +161,15 @@ def generate_diff_svg(stacks_a, total_a, stacks_b, total_b, title="Differential 
         safe_name = html.escape(b["name"], quote=True)
         tooltip = f"{safe_name} | Base: {b['pct_base']:.2f}% | Cand: {b['pct_cand']:.2f}% | Δ: {b['delta']:+.2f}%"
 
-        box_elements.append(f"""
-        <g class="func" data-info="{tooltip}">
-            <rect x="{b['x']:.1f}" y="{y:.1f}" width="{b['width']:.1f}" height="{svg_box_height - 2}" rx="2" fill="{b['color']}" stroke="#ffffff" stroke-width="0.5"/>
-            <text x="{b['x'] + 4:.1f}" y="{y + 12:.1f}" fill="{b['text_color']}" font-size="10" font-family="monospace">{label}</text>
-        </g>
-        """)
+        box_elements.append(
+            f'<g class="func" data-info="{tooltip}">\n'
+            f'            <rect x="{b["x"]:.1f}" y="{y:.1f}" width="{b["width"]:.1f}" height="{svg_box_height - 2}" rx="2" fill="{b["color"]}" stroke="#ffffff" stroke-width="0.5"/>\n'
+            f'            <text x="{b["x"] + 4:.1f}" y="{y + 12:.1f}" fill="{b["text_color"]}" font-size="10" font-family="monospace">{label}</text>\n'
+            "        </g>"
+        )
 
     safe_title = html.escape(title)
+    boxes_markup = "\n        ".join(box_elements)
     svg_content = f"""<svg version="1.1" width="100%" height="{svg_height}" viewBox="0 0 {svg_width} {svg_height}" xmlns="http://www.w3.org/2000/svg" style="background:#f8fafc;">
     <style>
         .func:hover rect {{ stroke: #000000; stroke-width: 1.5; cursor: pointer; }}
@@ -182,7 +189,7 @@ def generate_diff_svg(stacks_a, total_a, stacks_b, total_b, title="Differential 
 
     <!-- Flamegraph Boxes -->
     <g id="boxes">
-        {"".join(box_elements)}
+        {boxes_markup}
     </g>
 
     <!-- Dynamic Status Bar -->
@@ -262,7 +269,8 @@ def main():
     svg_content, num_boxes = generate_diff_svg(stacks_a, total_a, stacks_b, total_b, title=args.title)
     out_file = Path(args.output)
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(svg_content, encoding="utf-8")
+    with out_file.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(svg_content)
     print(f"[flamegraph] Differential SVG generated ({num_boxes} frames): {out_file.resolve()}\n")
 
     return 0

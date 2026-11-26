@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from adapters.base import BaseAdapter
-from core.interleaved import analyze_paired, run_interleaved
+from core.interleaved import run_interleaved
 
 _SAFE_REF_RE = re.compile(r"^[A-Za-z0-9_./~^-]+$")
 
@@ -51,20 +51,24 @@ def git_rev_list(repo: Path, good: str, bad: str) -> List[str]:
         text=True,
         check=True,
     ).stdout.strip()
-    return [good_sha] + out
+    return [good_sha, *out]
 
 
 def _is_borderline(r: Dict[str, Any], alpha: float, min_effect_pct: float) -> bool:
     """Return True if a probe sits near the significance or effect-size boundary."""
     p = r["p_value"]
     shift = r["shift_pct"]
-    if r["verdict"] == "flag" and shift > 0:
-        # Borderline flag: p-value is within 5x of alpha or 95% CI does not clear min_effect_pct.
-        if p >= (alpha * 0.2) or not r.get("ci_clears_min_effect", True):
-            return True
-    if r["verdict"] != "flag" and shift > min_effect_pct and alpha <= p <= min(alpha * 3.0, 0.05):
+    if (
+        r["verdict"] == "flag"
+        and shift > 0
+        and ((not r.get("p_at_floor", False) and p >= (alpha * 0.2)) or not r.get("ci_clears_min_effect", False))
+    ):
         return True
-    return False
+    return bool(
+        r["verdict"] != "flag"
+        and shift > min_effect_pct
+        and alpha <= p <= min(alpha * 3.0, max(alpha * 1.5, 0.05))
+    )
 
 
 def _brief(r: Dict[str, Any]) -> Dict[str, Any]:
@@ -104,18 +108,8 @@ def _probe_commit(
         )
         confirm = run_interleaved(adapter, bench, art_good, art_cand, seed=seed + 1000, **probe_kwargs)
         # Decide from the independent confirmation batch alone so optional stopping does not
-        # inflate the false-positive rate; keep the pooled estimate for reporting only.
-        pooled = analyze_paired(
-            result["a_medians"] + confirm["a_medians"],
-            result["b_medians"] + confirm["b_medians"],
-            alpha=alpha,
-            min_effect_pct=min_effect_pct,
-        )
-        first = {k: result[k] for k in ("shift_pct", "shift_ci95_pct", "p_value", "verdict")}
+        # inflate the false-positive rate.
         result = confirm
-        result["first_batch"] = first
-        result["pooled_shift_pct"] = pooled["shift_pct"]
-        result["pooled_shift_ci95_pct"] = pooled["shift_ci95_pct"]
         result["repeated"] = True
 
     result["is_regressed"] = result["verdict"] == "flag" and result["shift_pct"] > 0

@@ -45,6 +45,8 @@ def validate_adapter_synthetic(
     min_noise_floor_pct: float = 0.0,
 ) -> SyntheticValidationResult:
     """Execute the 3-point synthetic injection validation test on an adapter."""
+    if reps < 1:
+        raise ValueError("reps must be >= 1")
     print(f"\n[Synthetic Validation] Testing adapter '{adapter.__class__.__name__}' on benchmark '{bench_name}'...")
 
     # Discard 3 full warmup reps to prime OS caches, CPU frequency governor, and i-cache.
@@ -57,6 +59,8 @@ def validate_adapter_synthetic(
     print("  Collecting baseline A (0ns injection)...")
     base_a = _collect_medians(adapter, bench_name, reps, iters, warmup)
     base_median_ns = float(np.median(base_a))
+    if not np.isfinite(base_median_ns) or base_median_ns <= 0:
+        raise ValueError(f"baseline median must be > 0 (got {base_median_ns!r})")
     print(f"  Baseline median: {base_median_ns:,.1f} ns")
 
     print("  Collecting baseline B (0ns injection, true negative check)...")
@@ -85,10 +89,10 @@ def validate_adapter_synthetic(
     small_target_pct = 100.0 * small_inject_ns / base_median_ns
     small_detectable = bool(
         small_res["noise_floor_pct"] < small_target_pct
-        and abs(small_res["shift_pct"]) <= 3.0 * small_target_pct
+        and 0.0 < small_res["shift_pct"] <= 3.0 * small_target_pct
     )
     small_gated = (small_res["verdict"] == "ok") or small_detectable
-    floor_pos = "below" if small_detectable else "above"
+    floor_pos = "below" if small_res["noise_floor_pct"] < small_target_pct else "above"
     print(
         f"  -> Small Injection: shift={small_res['shift_pct']:+.2f}%, "
         f"floor={small_res['noise_floor_pct']:.2f}% [Verdict: {small_res['verdict'].upper()}] "

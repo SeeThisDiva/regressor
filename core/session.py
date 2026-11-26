@@ -8,7 +8,7 @@ host after migration). Comparisons that cross such a gap are tagged as
 environment-confounded rather than silently trusted.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, List, Optional, Sequence
 
 # Comparisons whose two runs are separated by more than this are treated as
@@ -21,9 +21,13 @@ def session_gap_minutes(base_commit: Any, cand_commit: Any) -> Optional[float]:
     try:
         end = datetime.fromisoformat(base_commit["run_finished_utc"])
         start = datetime.fromisoformat(cand_commit["run_started_utc"])
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        return round((start - end).total_seconds() / 60.0, 1)
     except (TypeError, ValueError, KeyError, IndexError):
         return None
-    return round((start - end).total_seconds() / 60.0, 1)
 
 
 def is_session_break(gap_min: Optional[float], threshold_min: float = SESSION_BREAK_MIN) -> bool:

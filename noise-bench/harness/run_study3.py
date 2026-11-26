@@ -601,7 +601,7 @@ def validate_resume_state(args: argparse.Namespace) -> None:
 
 def run_sweep(args: argparse.Namespace) -> int:
     """Execute the resumable Study 3 commit sweep."""
-    if not args.baseline_session or getattr(args, "resume", False):
+    if not args.baseline_session:
         validate_resume_state(args)
 
     regex_repo = Path(args.regex_repo).resolve()

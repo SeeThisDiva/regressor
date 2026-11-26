@@ -49,10 +49,27 @@ def walsh_hl(diffs: List[float]) -> float:
 
 
 def bootstrap_ci(diffs: List[float], n_boot: int = 2000, seed: int = 0) -> Tuple[float, float]:
+    if not diffs:
+        raise ValueError("bootstrap_ci requires at least 1 paired difference")
     rng = random.Random(seed)
     n = len(diffs)
     ests = sorted(walsh_hl([diffs[rng.randrange(n)] for _ in range(n)]) for _ in range(n_boot))
     return ests[int(0.025 * n_boot)], ests[min(n_boot - 1, int(0.975 * n_boot))]
+
+
+def _exact_wilcoxon_p(ranks: List[float], signs: List[int]) -> float:
+    """Exact two-sided sign-rank enumeration over 2^n sign assignments (small N)."""
+    n = len(ranks)
+    w_obs = sum(r for r, s in zip(ranks, signs, strict=True) if s > 0)
+    total_w = sum(ranks)
+    dev_obs = abs(w_obs - 0.5 * total_w)
+    extreme = 0
+    total = 1 << n
+    for mask in range(total):
+        w = sum(ranks[i] for i in range(n) if (mask >> i) & 1)
+        if abs(w - 0.5 * total_w) >= dev_obs - 1e-12:
+            extreme += 1
+    return extreme / total
 
 
 def wilcoxon_p(diffs: List[float]) -> float:
@@ -64,25 +81,33 @@ def wilcoxon_p(diffs: List[float]) -> float:
             return 1.0
         return float(stats.wilcoxon(diffs, alternative="two-sided", zero_method="wilcox").pvalue)
     except ImportError:
-        # Pure-stdlib exact sign-rank fallback for small N (or normal approx if ties/large N).
         nz = [d for d in diffs if d != 0]
         n = len(nz)
         if n == 0:
             return 1.0
         ranked = sorted(enumerate(nz), key=lambda kv: abs(kv[1]))
+        ranks = [0.0] * n
+        signs = [1 if d > 0 else -1 for _, d in ranked]
         w_plus = 0.0
+        tie_corr = 0.0
         i = 0
         while i < n:
             j = i
             while j + 1 < n and abs(ranked[j + 1][1]) == abs(ranked[i][1]):
                 j += 1
+            t = j - i + 1
+            tie_corr += t * t * t - t
             avg_rank = 0.5 * ((i + 1) + (j + 1))
             for k in range(i, j + 1):
+                ranks[k] = avg_rank
                 if ranked[k][1] > 0:
                     w_plus += avg_rank
             i = j + 1
+        if n <= 20:
+            return _exact_wilcoxon_p(ranks, signs)
         mean_w = n * (n + 1) / 4.0
-        std_w = math.sqrt(n * (n + 1) * (2 * n + 1) / 24.0)
+        var_w = (n * (n + 1) * (2 * n + 1) - 0.5 * tie_corr) / 24.0
+        std_w = math.sqrt(var_w) if var_w > 0 else 0.0
         z = (w_plus - mean_w) / std_w if std_w > 0 else 0.0
         return math.erfc(abs(z) / math.sqrt(2.0))
 
@@ -94,6 +119,8 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=200, help="Warmup iterations per process (default: 200)")
     ap.add_argument("--seed", type=int, default=0, help="RNG seed for AB/BA pair order")
     args = ap.parse_args()
+    if args.pairs < 1 or args.iters < 1 or args.warmup < 0:
+        ap.error("--pairs and --iters must be >= 1, and --warmup must be >= 0")
 
     base_bin = build_variant("base")
     cand_bin = build_variant("cand")
@@ -111,7 +138,9 @@ def main() -> int:
             cand_meds.append(run_once(cand_bin, args.iters, args.warmup))
             base_meds.append(run_once(base_bin, args.iters, args.warmup))
 
-    diffs = [100.0 * (c - b) / b for b, c in zip(base_meds, cand_meds)]
+    if any(b <= 0 for b in base_meds):
+        raise ValueError("Base medians must be > 0")
+    diffs = [100.0 * (c - b) / b for b, c in zip(base_meds, cand_meds, strict=True)]
     hl = walsh_hl(diffs)
     ci_lo, ci_hi = bootstrap_ci(diffs)
     p_val = wilcoxon_p(diffs)

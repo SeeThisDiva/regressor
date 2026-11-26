@@ -83,7 +83,7 @@ def test_by_is_more_conservative_than_bh():
     n_by = sum(c["fdr_significant"] for c in by)
     assert n_bh == 5
     assert n_by == 1        # alpha / H(8) = 0.05 / 2.718 -> only p=0.001 survives
-    assert all(c_bh["fdr_significant"] for c_bh, c_by in zip(bh, by) if c_by["fdr_significant"])
+    assert all(c_bh["fdr_significant"] for c_bh, c_by in zip(bh, by, strict=True) if c_by["fdr_significant"])
 
 
 def test_fdr_rejects_unknown_method():

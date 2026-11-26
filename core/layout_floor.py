@@ -130,6 +130,8 @@ def _evaluate_commit_subset(
         cand_sha7 = str(cand_c["short_sha"])[:7]
         is_null = idx in null_indices
         for bench in benchmarks:
+            if bench not in base_c.get("runs", {}) or bench not in cand_c.get("runs", {}):
+                continue
             min_floor = float(floors.get(bench, 0.0)) if floors is not None else 0.0
             res = compare_distributions(
                 np.asarray(base_c["runs"][bench], dtype=np.float64),
@@ -189,11 +191,16 @@ def _evaluate_validation_gate_detection(
     *,
     base_seed: int = 1000,
 ) -> Dict[str, int]:
+    if not commits:
+        raise ValueError("commits must not be empty")
     before_hits = 0
     after_hits = 0
     for b_idx, bench in enumerate(benchmarks):
-        med_ns = float(np.median([np.median(c["runs"][bench]) for c in commits]))
-        med_cv = float(np.median([sample_cv(c["runs"][bench]) for c in commits]))
+        bench_runs = [c["runs"][bench] for c in commits if bench in c.get("runs", {}) and c["runs"][bench]]
+        if not bench_runs:
+            continue
+        med_ns = float(np.median([np.median(r) for r in bench_runs]))
+        med_cv = float(np.median([sample_cv(r) for r in bench_runs]))
 
         with contextlib.redirect_stdout(io.StringIO()):
             res_before = validate_adapter_synthetic(
@@ -235,6 +242,8 @@ def _evaluate_heldout_injections(
                 base_runs_map = commits[idx - 1]["runs"]
                 cand_runs_map = commits[idx]["runs"]
                 for bench in benchmarks:
+                    if bench not in base_runs_map or bench not in cand_runs_map:
+                        continue
                     base_arr = np.asarray(base_runs_map[bench], dtype=np.float64)
                     cand_arr = np.asarray(cand_runs_map[bench], dtype=np.float64) * scale
                     r_before = compare_distributions(

@@ -12,7 +12,10 @@ import argparse
 import gzip
 import json
 import math
+import os
 import platform
+import sqlite3
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -47,6 +50,7 @@ from core.report import (
     format_summary_text,
     load_project_noise_floor_multiplier,
     load_triage_entries,
+    match_triage_entry,
     render_summary_markdown,
     validate_project_name,
 )
@@ -64,8 +68,6 @@ ADAPTER_REGISTRY = {
     "RegexAdapter": RegexAdapter,
     "PyMicroAdapter": PyMicroAdapter,
 }
-
-_validate_project_name = validate_project_name
 
 _COMMIT_EXPORT_FIELDS = (
     "sha",
@@ -131,11 +133,6 @@ def _project_benchmarks(db: Database, proj_id: int, name: str) -> List[str]:
     return db.get_project_benchmarks(proj_id)
 
 
-def _project_noise_floor_multiplier(name: str) -> float:
-    """Return configured noise-floor multiplier from `projects/<name>.toml` (default 3.0)."""
-    return load_project_noise_floor_multiplier(name)
-
-
 def _load_triage(name: str) -> Dict[tuple, tuple]:
     """Load optional human triage annotations from `projects/<name>.triage.json`."""
     return {
@@ -144,8 +141,13 @@ def _load_triage(name: str) -> Dict[tuple, tuple]:
     }
 
 
-def _require_project(db_path: str, project_name: str, init_hint: bool = False) -> Tuple[Database, Optional[int]]:
+def _require_project(db_path: str, project_name: str, init_hint: bool = False) -> Tuple[Optional[Database], Optional[int]]:
     """Open `Database(db_path)` and resolve `project_name`, printing an error if missing."""
+    validate_project_name(project_name)
+    if db_path != ":memory:" and not Path(db_path).is_file():
+        hint = " in database. Run 'regressor init' first." if init_hint else "."
+        print(f"Error: database '{db_path}' not found; project '{project_name}' not found{hint}", file=sys.stderr)
+        return None, None
     db = Database(db_path)
     proj_id = db.get_project_id(project_name)
     if not proj_id:
@@ -218,9 +220,9 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 def cmd_export_data(args: argparse.Namespace) -> int:
     """Write a project's commits and per-run medians to a portable gzipped JSON file."""
-    _validate_project_name(args.project)
+    validate_project_name(args.project)
     db, proj_id = _require_project(args.db, args.project)
-    if proj_id is None:
+    if db is None or proj_id is None:
         return 1
 
     runs = db.get_project_runs(proj_id)
@@ -230,6 +232,9 @@ def cmd_export_data(args: argparse.Namespace) -> int:
         for c in db.get_project_commits(proj_id)
     ]
     out = Path(args.out or ROOT_DIR / "data" / f"{args.project}_history.json.gz")
+    if out.exists() and out.is_dir():
+        print(f"Error: output path '{out}' is a directory.", file=sys.stderr)
+        return 1
     out.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(out, "wt", encoding="utf-8") as f:
         json.dump({"format": 1, "project": args.project, "commits": commits}, f, separators=(",", ":"))
@@ -242,9 +247,10 @@ def _validate_import_blob(blob: Any) -> None:
     """Validate an export-data JSON payload completely before writing to SQLite."""
     if not isinstance(blob, dict) or not isinstance(blob.get("project"), str) or not isinstance(blob.get("commits"), list):
         raise ValueError("not a regressor export file (expected keys 'project' and 'commits')")
-    _validate_project_name(blob["project"])
+    validate_project_name(blob["project"])
 
     required = (*_COMMIT_EXPORT_FIELDS, "runs")
+    str_fields = ("author_date", "subject", "cpu_model", "rustc_version", "run_started_utc", "run_finished_utc")
     for i, c in enumerate(blob["commits"]):
         if not isinstance(c, dict):
             raise ValueError(f"commit #{i} is not an object")
@@ -253,8 +259,17 @@ def _validate_import_blob(blob: Any) -> None:
             raise ValueError(f"commit #{i} is missing {missing}")
         if not isinstance(c["sha"], str) or not c["sha"] or not isinstance(c["runs"], dict):
             raise ValueError(f"commit #{i} has an invalid sha or runs field")
+        if not isinstance(c["short_sha"], str) or not c["short_sha"]:
+            raise ValueError(f"commit #{i} has an invalid short_sha field")
+        for sf in str_fields:
+            if not isinstance(c[sf], str):
+                raise ValueError(f"commit {c['sha'][:10]} field {sf!r} must be a string")
+        if not isinstance(c["build_ok"], (bool, int)) or isinstance(c["build_seconds"], bool) or not isinstance(
+            c["build_seconds"], (int, float)
+        ) or not math.isfinite(float(c["build_seconds"])) or float(c["build_seconds"]) < 0:
+            raise ValueError(f"commit {c['sha'][:10]} has invalid build metadata")
         for bench, medians in c["runs"].items():
-            if not isinstance(medians, list):
+            if not isinstance(bench, str) or not bench or not isinstance(medians, list):
                 raise ValueError(f"commit {c['sha'][:10]} benchmark {bench!r}: runs must be a list")
             for m in medians:
                 if isinstance(m, bool) or not isinstance(m, (int, float)) or not math.isfinite(m) or m <= 0:
@@ -299,17 +314,16 @@ def cmd_import_data(args: argparse.Namespace) -> int:
             run_started_utc=c["run_started_utc"],
             run_finished_utc=c["run_finished_utc"],
         )
-        n_runs += db.insert_runs_bulk(
-            (cid, bench, idx, "", float(m))
-            for bench, medians in c["runs"].items()
-            for idx, m in enumerate(medians, start=1)
-        )
+        n_runs += db.replace_commit_runs(cid, c["runs"])
     print(f"[regressor] imported {len(blob['commits'])} commits, {n_runs} runs into {blob['project']}")
     return 0
 
 
 def cmd_dedupe(args: argparse.Namespace) -> int:
     """Remove duplicate commits and runs from older SQLite databases."""
+    if args.db != ":memory:" and not Path(args.db).is_file():
+        print(f"Error: database '{args.db}' not found.", file=sys.stderr)
+        return 1
     print(Database(args.db).dedupe())
     return 0
 
@@ -400,6 +414,7 @@ def cmd_validate_adapter(args: argparse.Namespace) -> int:
     if res.all_passed and canary_ok:
         print("✅ [Validation Gate Passed] Adapter and canary passed all synthetic ground-truth tests.")
         return 0
+    sys.stdout.flush()
     print(
         "❌ [Validation Gate Failed] Adapter failed synthetic sensitivity requirements. Do not run on real data.",
         file=sys.stderr,
@@ -423,9 +438,8 @@ def _compute_batch_comparisons(
         gap_min = session_gap_minutes(base_commit, cand_commit)
 
         for bench in benches:
-            base_runs = runs_by.get((base_commit["id"], bench), [])
             cand_runs = runs_by.get((cand_commit["id"], bench), [])
-            if len(base_runs) < 5 or len(cand_runs) < 5:
+            if len(cand_runs) < 5:
                 continue
 
             if window_k > 1:
@@ -434,6 +448,8 @@ def _compute_batch_comparisons(
                     for j in range(max(0, i - window_k), i)
                 ]
                 hist_runs = [r for r in hist_runs if len(r) >= 5]
+                if not hist_runs:
+                    continue
                 res = rolling_baseline_compare(
                     hist_runs,
                     cand_runs,
@@ -443,6 +459,9 @@ def _compute_batch_comparisons(
                     adjust_autocorr=adjust_autocorr,
                 )
             else:
+                base_runs = runs_by.get((base_commit["id"], bench), [])
+                if len(base_runs) < 5:
+                    continue
                 res = compare_distributions(
                     np.array(base_runs, dtype=np.float64),
                     np.array(cand_runs, dtype=np.float64),
@@ -466,41 +485,24 @@ def _compute_batch_comparisons(
     return comparisons
 
 
-def _lookup_triage_note(
-    triage_notes: Dict[tuple, tuple],
-    benchmark: str,
-    cand_sha: str,
-    cand_full_sha: str = "",
-) -> Tuple[str, str]:
-    """Match a triage `(note, status)` tuple by exact short SHA or prefix."""
-    direct = triage_notes.get((benchmark, cand_sha[:7])) or triage_notes.get((benchmark, cand_sha))
-    if direct is not None:
-        return direct
-    for (tb, tsha), val in triage_notes.items():
-        if tb != benchmark or not tsha:
-            continue
-        if (
-            cand_sha.startswith(tsha)
-            or cand_full_sha.startswith(tsha)
-            or (len(cand_sha) >= 4 and tsha.startswith(cand_sha))
-        ):
-            return val
-    return ("", "unreviewed")
-
-
 def _persist_batch_comparisons(
     db: Database,
     proj_id: int,
     comparisons: List[Dict[str, Any]],
-    triage_notes: Dict[tuple, tuple],
+    triage_entries: List[Dict[str, Any]],
 ) -> Tuple[int, int]:
     """Store batch comparisons with triage metadata and return `(pre_fdr_flags, post_fdr_flags)`."""
     n_flags = 0
     n_flags_fdr = 0
     for c in comparisons:
-        note, status = _lookup_triage_note(
-            triage_notes, c["benchmark"], c["cand_sha"], c.get("cand_full_sha", "")
+        entry = match_triage_entry(
+            triage_entries,
+            c["benchmark"],
+            c.get("cand_full_sha", ""),
+            c["cand_sha"],
         )
+        note = str(entry.get("note") or "") if entry else ""
+        status = str(entry.get("status") or "unreviewed") if entry else "unreviewed"
         if c["verdict"] == "flag":
             n_flags += 1
             if c["fdr_significant"]:
@@ -588,7 +590,7 @@ def _verify_legacy_study(
 def cmd_batch(args: argparse.Namespace) -> int:
     """Run batch change-point detection across stored commits and apply FDR correction."""
     db, proj_id = _require_project(args.db, args.project, init_hint=True)
-    if proj_id is None:
+    if db is None or proj_id is None:
         return 1
 
     commits = db.get_project_commits(proj_id)
@@ -598,7 +600,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
 
     db.clear_project_comparisons(proj_id)
     benches = _project_benchmarks(db, proj_id, args.project)
-    nf_mult = _project_noise_floor_multiplier(args.project)
+    nf_mult = load_project_noise_floor_multiplier(args.project)
     window_k = getattr(args, "rolling_window", 1) or 1
     adjust_autocorr = bool(getattr(args, "adjust_autocorr", False))
     fdr_method = getattr(args, "fdr", "bh") or "bh"
@@ -612,7 +614,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
         adjust_autocorr=adjust_autocorr,
     )
     bh_fdr_correct(comparisons, alpha=0.05, method=fdr_method)
-    n_flags, n_flags_fdr = _persist_batch_comparisons(db, proj_id, comparisons, _load_triage(args.project))
+    n_flags, n_flags_fdr = _persist_batch_comparisons(db, proj_id, comparisons, load_triage_entries(args.project))
     _print_batch_summary(args.project, len(commits), comparisons, n_flags, n_flags_fdr, fdr_method)
 
     if args.verify_legacy:
@@ -623,7 +625,7 @@ def cmd_batch(args: argparse.Namespace) -> int:
 def cmd_analyze(args: argparse.Namespace) -> int:
     """Run an ad-hoc pairwise comparison between two stored commits."""
     db, proj_id = _require_project(args.db, args.project)
-    if proj_id is None:
+    if db is None or proj_id is None:
         return 1
 
     commits = db.get_project_commits(proj_id)
@@ -693,6 +695,9 @@ def _print_power_table(bench: str, pw: Dict[str, Any], bar: str) -> None:
         f"\n{bar}\n  Power (within-session noise only): {bench}, pool={pw['pool_size']} runs, "
         f"{pw['trials_per_point']} trials/point\n{bar}"
     )
+    if not pw["power_grid"]:
+        print("  (Need at least 10 baseline repetitions to compute the power grid.)\n")
+        return
     effs = list(next(iter(pw["power_grid"].values())).keys())
     print("  " + "N".ljust(6) + "".join(f"{e:>8s}" for e in effs) + "   MDE@80%")
     for k, grid in pw["power_grid"].items():
@@ -706,13 +711,18 @@ def cmd_evaluate_power(args: argparse.Namespace) -> int:
     """Measure false-positive rates three ways and compute a statistical power curve."""
     from core.power import evaluate_power_curve, load_session_medians
 
-    db = Database(args.db)
-    proj_id = db.get_project_id(args.project)
-    benches = (
-        _project_benchmarks(db, proj_id, args.project)
-        if proj_id
-        else ["compile_moderate", "find_iter_userid", "is_match_status"]
-    )
+    if args.db == ":memory:" or Path(args.db).is_file():
+        db = Database(args.db)
+        proj_id = db.get_project_id(args.project)
+        benches = (
+            _project_benchmarks(db, proj_id, args.project)
+            if proj_id
+            else ["compile_moderate", "find_iter_userid", "is_match_status"]
+        )
+    else:
+        db = None
+        proj_id = None
+        benches = ["compile_moderate", "find_iter_userid", "is_match_status"]
     session = load_session_medians(Path(args.session_dir), benches)
     if not session:
         print(f"Error: no session data in {args.session_dir}", file=sys.stderr)
@@ -723,7 +733,19 @@ def cmd_evaluate_power(args: argparse.Namespace) -> int:
     counts = ", ".join(f"{b}: {len(v)} runs" for b, v in session.items())
     print(f"  Session data: {args.session_dir} ({counts})\n")
 
-    _print_fpr_tiers(db, proj_id, session, args.trials)
+    if db is not None:
+        _print_fpr_tiers(db, proj_id, session, args.trials)
+    else:
+        from core.power import aa_contiguous_split, aa_random_split
+
+        first_bench = next(iter(session))
+        meds = session[first_bench]
+        r_rand = aa_random_split(meds, trials=args.trials)
+        r_contig = aa_contiguous_split(meds)
+        print(f"  1. Within-session A/A (random split, {first_bench}):")
+        print(f"     FPR = {r_rand['fpr_pct']:.2f}% ({r_rand['flags']}/{r_rand['trials']}, 95% CI {r_rand['ci95_pct']})")
+        print(f"  2. Within-session A/A (contiguous half-split, {first_bench}):")
+        print(f"     verdict={r_contig['verdict']} shift={r_contig['shift_pct']:+.2f}% p={r_contig['p_value']:.3f}")
 
     bench = args.benchmark or next(iter(session))
     if bench not in session:
@@ -767,7 +789,7 @@ def _print_changepoints(project: str, bench: str, n_commits: int, cps: List[Dict
 def cmd_changepoint(args: argparse.Namespace) -> int:
     """Run series-level E-Divisive change-point detection across the commit timeline."""
     db, proj_id = _require_project(args.db, args.project)
-    if proj_id is None:
+    if db is None or proj_id is None:
         return 1
 
     commits = db.get_project_commits(proj_id)
@@ -775,16 +797,29 @@ def cmd_changepoint(args: argparse.Namespace) -> int:
         print("Error: Need at least 6 commits for series change-point detection.", file=sys.stderr)
         return 1
 
-    bench = args.benchmark or _project_benchmarks(db, proj_id, args.project)[0]
+    benches = _project_benchmarks(db, proj_id, args.project)
+    if not args.benchmark and not benches:
+        print(f"Error: no benchmarks or runs found for project '{args.project}'.", file=sys.stderr)
+        return 1
+    bench = args.benchmark or benches[0]
     known = db.get_project_benchmarks(proj_id)
     if bench not in known:
         print(f"Error: benchmark '{bench}' has no runs in '{args.project}' (have: {', '.join(known)})", file=sys.stderr)
         return 1
 
-    shas = [c["short_sha"] for c in commits]
-    series_runs = [db.get_commit_runs(c["id"], bench) for c in commits]
-    known_breaks = find_session_break_indices(commits)
-    nf_mult = _project_noise_floor_multiplier(args.project)
+    valid_pairs = [(c, runs) for c in commits if (runs := db.get_commit_runs(c["id"], bench))]
+    if len(valid_pairs) < 6:
+        print(
+            f"Error: Need at least 6 commits with runs for benchmark '{bench}' (found {len(valid_pairs)}).",
+            file=sys.stderr,
+        )
+        return 1
+
+    valid_commits = [c for c, _ in valid_pairs]
+    shas = [c["short_sha"] for c in valid_commits]
+    series_runs = [runs for _, runs in valid_pairs]
+    known_breaks = find_session_break_indices(valid_commits)
+    nf_mult = load_project_noise_floor_multiplier(args.project)
     cps = detect_series_changepoints_edivisive(
         shas,
         series_runs,
@@ -792,7 +827,7 @@ def cmd_changepoint(args: argparse.Namespace) -> int:
         known_breaks=known_breaks,
         noise_floor_multiplier=nf_mult,
     )
-    _print_changepoints(args.project, bench, len(commits), cps)
+    _print_changepoints(args.project, bench, len(valid_commits), cps)
     return 0
 
 
@@ -843,11 +878,15 @@ def _write_interleaved_reports(
     """Write optional JSON and Markdown reports for `compare-interleaved`."""
     if args.json:
         payload = {"base": args.base, "cand": args.cand, "env": env, "canary": canary, "results": results}
-        Path(args.json).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        out_json = Path(args.json)
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     if args.markdown:
         from core.report import render_markdown
 
-        Path(args.markdown).write_text(
+        out_md = Path(args.markdown)
+        out_md.parent.mkdir(parents=True, exist_ok=True)
+        out_md.write_text(
             render_markdown(args.base, args.cand, results, env, canary),
             encoding="utf-8",
         )
@@ -922,8 +961,20 @@ def cmd_bisect(args: argparse.Namespace) -> int:
         if not (args.repo and args.good and args.bad):
             print("Error: --repo, --good and --bad are required (or use --demo)", file=sys.stderr)
             return 1
+        repo_path = Path(args.repo)
+        if not repo_path.is_dir():
+            print(f"Error: repository directory not found: {args.repo}", file=sys.stderr)
+            return 1
         adapter = _make_adapter(args.adapter, args)
-        commits = git_rev_list(Path(args.repo), args.good, args.bad)
+        try:
+            commits = git_rev_list(repo_path, args.good, args.bad)
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or str(exc)).strip()
+            print(f"Error: git rev-list failed: {detail}", file=sys.stderr)
+            return 1
+        except (RuntimeError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         bench = args.benchmark or adapter.list_benchmarks()[0]
 
     print(f"[bisect] {len(commits)} commits, benchmark={bench}, {args.pairs} pairs per probe")
@@ -962,7 +1013,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 def cmd_summary(args: argparse.Namespace) -> int:
     """Compute publishable numbers from DB (or a study archive) + triage JSON."""
-    _validate_project_name(args.project)
+    validate_project_name(args.project)
     study_arg = getattr(args, "study", None)
     if study_arg:
         from server.app import _discover_studies, _load_archive_dataset
@@ -980,7 +1031,11 @@ def cmd_summary(args: argparse.Namespace) -> int:
                 return 1
             meta = {"id": candidate.stem, "path": str(candidate), "default_fdr": "by"}
         fdr = getattr(args, "fdr", None) or meta["default_fdr"]
-        ds = _load_archive_dataset(meta, fdr, projects_dir)
+        try:
+            ds = _load_archive_dataset(meta, fdr, projects_dir)
+        except (OSError, EOFError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            print(f"Error: cannot load study '{study_arg}': {exc}", file=sys.stderr)
+            return 1
         if ds["project"] != args.project:
             print(f"Error: Study '{study_arg}' is for project '{ds['project']}', not '{args.project}'.", file=sys.stderr)
             return 1
@@ -994,8 +1049,14 @@ def cmd_summary(args: argparse.Namespace) -> int:
             study=meta["id"],
         )
     else:
+        if getattr(args, "fdr", None):
+            print(
+                "Error: --fdr is only supported with --study (for SQLite DBs, pass --fdr to 'regressor batch').",
+                file=sys.stderr,
+            )
+            return 1
         db, proj_id = _require_project(args.db, args.project, init_hint=True)
-        if proj_id is None:
+        if db is None or proj_id is None:
             return 1
         summary = compute_project_summary(db, args.project)
 
@@ -1017,7 +1078,11 @@ def cmd_export_site(args: argparse.Namespace) -> int:
     """Export a self-contained static dashboard bundle for GitHub Pages / static hosting."""
     from server.app import export_static_site
 
-    info = export_static_site(Path(args.out_dir), db_path=args.db)
+    out_dir = Path(args.out_dir)
+    if out_dir.exists() and not out_dir.is_dir():
+        print(f"Error: output path '{out_dir}' exists and is not a directory.", file=sys.stderr)
+        return 1
+    info = export_static_site(out_dir, db_path=args.db)
     print(
         f"[regressor] Exported static site to {info['out_dir']} "
         f"({info['studies']} studies, {info['flamegraphs']} flamegraphs, {info['files_written']} files)"
@@ -1148,7 +1213,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--db",
-        default="regressor.db",
+        default=os.environ.get("REGRESSOR_DB", "regressor.db"),
         help="Path to SQLite database file (default: %(default)s)",
     )
     subparsers = parser.add_subparsers(dest="command", metavar="<command>", help="Available commands")
@@ -1167,6 +1232,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_val.add_argument("adapter", choices=adapters, help="Adapter class name to validate")
     p_val.add_argument("--benchmark", help="Benchmark identifier to test (default: adapter's first benchmark)")
+    p_val.add_argument("--repo", help="Target repository path (for RegexAdapter)")
     p_val.add_argument("--reps", type=positive_int, default=25, help="Repetitions per injection level (default: %(default)s)")
 
     subparsers.add_parser(
@@ -1375,7 +1441,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
     try:
         return commands[args.command](args)
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, FileNotFoundError, IsADirectoryError, NotADirectoryError, PermissionError, sqlite3.Error, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

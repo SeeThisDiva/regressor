@@ -36,6 +36,7 @@ jobs:
           base: ${{ github.event.pull_request.base.sha }}
           head: ${{ github.event.pull_request.head.sha }}
       - uses: actions/github-script@v9
+        if: (success() || failure()) && steps.perf.outputs.report != ''
         env:
           REPORT_PATH: ${{ steps.perf.outputs.report }}
         with:
@@ -43,6 +44,6 @@ jobs:
             const body = require('fs').readFileSync(process.env.REPORT_PATH, 'utf8');
             const { data: comments } = await github.rest.issues.listComments({
               ...context.repo, issue_number: context.issue.number });
-            const old = comments.find(c => c.body.includes('<!-- regressor-report -->'));
+            const old = comments.find(c => (c.body || '').includes('<!-- regressor-report -->'));
             if (old) await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body });
             else await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });

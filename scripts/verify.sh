@@ -27,6 +27,12 @@ cleanup() {
 trap cleanup EXIT
 
 if [ "${1:-}" != "" ]; then
+  case "$1" in
+    -*|*..*|*@\{*)
+      echo "FAIL: invalid git ref '$1'" >&2
+      exit 1
+      ;;
+  esac
   target="$(mktemp -d)" || exit 1
   git -C "$here" worktree add -q --detach "$target" "$1" || {
     rm -rf "$target" 2>/dev/null || true

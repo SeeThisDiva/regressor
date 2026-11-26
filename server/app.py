@@ -11,8 +11,10 @@ this module has no filesystem side effects.
 
 import gzip
 import json
+import math
 import os
 import re
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Mapping, Optional, Tuple
@@ -50,7 +52,7 @@ _KNOWN_STUDY_META = {
     "regex_study2_history.json.gz": ("study2", "Study 2 · Jan–Nov 2026 (4733e28..3d79fe9)", "bh"),
     "regex_study3_history.json.gz": ("study3", "Study 3 · Full Year (rebar suite)", "by"),
 }
-_SAFE_STUDY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_SAFE_STUDY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 
 CSP_POLICY = (
     "default-src 'self'; "
@@ -126,10 +128,14 @@ def _require_project(db: Database, project: str) -> int:
 
 
 def _validate_sha_prefix(prefix: str, label: str = "SHA prefix") -> None:
-    if len(prefix) < MIN_SHA_PREFIX or len(prefix) > MAX_SHA_PREFIX:
+    if (
+        len(prefix) < MIN_SHA_PREFIX
+        or len(prefix) > MAX_SHA_PREFIX
+        or any(ch.isspace() or ord(ch) < 32 for ch in prefix)
+    ):
         raise HTTPException(
             status_code=400,
-            detail=f"{label} must be between {MIN_SHA_PREFIX} and {MAX_SHA_PREFIX} characters",
+            detail=f"{label} must be between {MIN_SHA_PREFIX} and {MAX_SHA_PREFIX} non-control characters",
         )
 
 
@@ -197,7 +203,10 @@ def _discover_studies(data_dir: Path) -> List[Dict[str, Any]]:
             sid, label, default_fdr = _KNOWN_STUDY_META[path.name]
         else:
             stem = path.name[:-8]  # strip .json.gz
-            sid = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("._-") or "study"
+            sid = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem)
+            sid = re.sub(r"\.{2,}", "_", sid).strip("._-") or "study"
+            if sid == "db":
+                sid = "archive_db"
             label = stem.replace("_", " ")
             default_fdr = "by"
         studies.append({
@@ -223,15 +232,19 @@ def _load_archive_dataset(
     path = Path(study_meta["path"])
     with gzip.open(path, "rt", encoding="utf-8") as f:
         blob = json.load(f)
+    if not isinstance(blob, dict) or not isinstance(blob.get("commits"), list):
+        raise ValueError(f"Invalid study archive schema in {path.name}")
 
     project = str(blob.get("project") or "regex")
-    raw_commits = blob.get("commits") or []
+    raw_commits = blob["commits"]
     commits: List[Dict[str, Any]] = []
     runs_by: Dict[Tuple[int, str], List[float]] = {}
     bench_order: List[str] = []
     bench_seen: set = set()
 
     for idx, c in enumerate(raw_commits, start=1):
+        if not isinstance(c, dict) or not isinstance(c.get("sha"), str) or not isinstance(c.get("short_sha"), str):
+            raise ValueError(f"Invalid commit #{idx - 1} in {path.name}")
         c_dict = {
             "id": idx,
             "sha": c["sha"],
@@ -247,10 +260,15 @@ def _load_archive_dataset(
         }
         commits.append(c_dict)
         for bench, medians in (c.get("runs") or {}).items():
+            if not isinstance(medians, list):
+                raise ValueError(f"Invalid runs list for {bench!r} in {path.name}")
+            clean_meds = [float(m) for m in medians]
+            if any(not math.isfinite(m) or m <= 0 for m in clean_meds):
+                raise ValueError(f"Invalid non-finite or non-positive median for {bench!r} in {path.name}")
             if bench not in bench_seen:
                 bench_seen.add(bench)
                 bench_order.append(bench)
-            runs_by[(idx, bench)] = [float(m) for m in medians]
+            runs_by[(idx, bench)] = clean_meds
 
     benchmarks = sorted(bench_order)
     nf_mult = load_project_noise_floor_multiplier(project, projects_dir=projects_dir)
@@ -311,7 +329,7 @@ def _build_benchmark_series(
     flagged_map = flagged if isinstance(flagged, dict) else {k: {} for k in flagged}
 
     series_by_bench: Dict[str, List[Dict[str, Any]]] = {b: [] for b in benchmarks}
-    for commit, gap_min in zip(commits, commit_session_gaps(commits)):
+    for commit, gap_min in zip(commits, commit_session_gaps(commits), strict=True):
         cid = commit["id"]
         full_sha = commit["sha"]
         short_sha = commit["short_sha"]
@@ -323,7 +341,10 @@ def _build_benchmark_series(
             runs = runs_by.get((cid, bench))
             if not runs:
                 continue
-            arr = np.asarray(runs, dtype=np.float64)
+            finite_runs = [float(x) for x in runs if isinstance(x, (int, float)) and math.isfinite(x) and x > 0]
+            if not finite_runs:
+                continue
+            arr = np.asarray(finite_runs, dtype=np.float64)
             sorted_arr = np.sort(arr)
             lo_idx, hi_idx = _median_ci_indices(len(sorted_arr))
             p10, med, p90 = np.percentile(arr, [10, 50, 90])
@@ -454,10 +475,11 @@ def _build_distribution_payload(
     runs_by_benchmark: Dict[str, List[float]],
 ) -> Dict[str, Any]:
     """Assemble commit metadata, session context, and per-benchmark histograms."""
-    bench_data = {
-        bench: summarize_distribution(medians, bins=HISTOGRAM_BINS)
-        for bench, medians in runs_by_benchmark.items()
-    }
+    bench_data: Dict[str, Any] = {}
+    for bench, medians in runs_by_benchmark.items():
+        clean = [float(x) for x in medians if isinstance(x, (int, float)) and math.isfinite(x) and x > 0]
+        if clean:
+            bench_data[bench] = summarize_distribution(clean, bins=HISTOGRAM_BINS)
     gap_min = session_gap_minutes(prev_commit, commit) if prev_commit is not None else None
     return {
         "commit": {
@@ -562,7 +584,13 @@ def create_app(
         mtime_ns = Path(meta["path"]).stat().st_mtime_ns
         key = (study_id, fdr_method, mtime_ns)
         if key not in study_cache:
-            study_cache[key] = _load_archive_dataset(meta, fdr_method, resolved_projects_dir)
+            try:
+                study_cache[key] = _load_archive_dataset(meta, fdr_method, resolved_projects_dir)
+            except (OSError, EOFError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Corrupt or invalid study archive '{study_id}': {exc}",
+                ) from exc
         return study_cache[key]
 
     def _load_project_dataset(
@@ -574,18 +602,23 @@ def create_app(
     ) -> Tuple[str, Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
         _validate_project_name(name)
         study_id = _validate_study_param(study)
-        triage_entries = load_triage_entries(
-            name, projects_dir=resolved_projects_dir, assets_dir=resolved_assets_dir
-        )
-        all_flamegraphs = discover_flamegraphs(assets_dir=resolved_assets_dir)
+        _validate_fdr_param(fdr, "bh")
 
         if study_id is not None:
             ds = _get_study_dataset(study_id, fdr)
             if ds["project"] != name:
                 raise HTTPException(status_code=404, detail=f"Project '{name}' not found in study '{study_id}'")
+            triage_entries = load_triage_entries(
+                name, projects_dir=resolved_projects_dir, assets_dir=resolved_assets_dir
+            )
+            all_flamegraphs = discover_flamegraphs(assets_dir=resolved_assets_dir)
             return study_id, ds, triage_entries, all_flamegraphs
 
         proj_id = _require_project(db, name)
+        triage_entries = load_triage_entries(
+            name, projects_dir=resolved_projects_dir, assets_dir=resolved_assets_dir
+        )
+        all_flamegraphs = discover_flamegraphs(assets_dir=resolved_assets_dir)
         ds = {
             "commits": db.get_project_commits(proj_id),
             "comparisons": db.get_project_comparisons(proj_id),
@@ -638,14 +671,16 @@ def create_app(
         db_projects = [p["name"] for p in db.get_all_projects_summary()]
         items: List[Dict[str, Any]] = [_sqlite_study_entry(db_projects)]
         for s in _discover_studies(resolved_data_dir):
-            proj_name = "regex"
+            proj_name = None
             try:
                 with gzip.open(s["path"], "rt", encoding="utf-8") as fh:
                     blob = json.load(fh)
-                if isinstance(blob, dict) and isinstance(blob.get("project"), str):
+                if isinstance(blob, dict) and isinstance(blob.get("project"), str) and isinstance(blob.get("commits"), list):
                     proj_name = blob["project"]
-            except (OSError, json.JSONDecodeError):
-                pass
+            except (OSError, EOFError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                continue
+            if proj_name is None:
+                continue
             items.append({
                 "id": s["id"],
                 "label": s["label"],
@@ -757,6 +792,8 @@ def create_app(
                 raise HTTPException(status_code=404, detail=f"Project '{project}' not found in study '{study_id}'")
             commit, err = resolve_commit_prefix(ds["commits"], sha)
             if err or commit is None:
+                if err and "ambiguous" in err:
+                    raise HTTPException(status_code=400, detail=err)
                 raise HTTPException(status_code=404, detail=f"Commit '{sha}' not found")
             idx = ds["commits"].index(commit)
             prev_commit = ds["commits"][idx - 1] if idx > 0 else None
@@ -768,7 +805,10 @@ def create_app(
             return _build_distribution_payload(commit, prev_commit, runs_by_benchmark)
 
         proj_id = _require_project(db, project) if project is not None else None
-        details = db.get_commit_details(sha, project_id=proj_id)
+        try:
+            details = db.get_commit_details(sha, project_id=proj_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if details is None:
             raise HTTPException(status_code=404, detail=f"Commit '{sha}' not found")
         return _build_distribution_payload(details["commit"], details["prev_commit"], details["runs_by_benchmark"])
@@ -889,8 +929,12 @@ def export_static_site(
 
     _write_json("flamegraphs.json", all_flamegraphs)
 
-    db = Database(resolved_db)
-    projects = [_format_project_entry(p) for p in db.get_all_projects_summary()]
+    if resolved_db == ":memory:" or Path(resolved_db).is_file():
+        db = Database(resolved_db)
+        projects = [_format_project_entry(p) for p in db.get_all_projects_summary()]
+    else:
+        db = None
+        projects = []
     _write_json("projects.json", projects)
 
     exported_studies: List[Dict[str, Any]] = []
@@ -983,13 +1027,18 @@ def export_static_site(
 
 
 _default_app: Optional[FastAPI] = None
+_default_app_db: Optional[str] = None
+_default_app_lock = threading.Lock()
 
 
 def __getattr__(name: str):
     """Lazily build `server.app:app` for `uvicorn server.app:app` without import-time DB side effects."""
-    global _default_app
+    global _default_app, _default_app_db
     if name == "app":
-        if _default_app is None:
-            _default_app = create_app()
-        return _default_app
+        target_db = _resolve_db_path(None)
+        with _default_app_lock:
+            if _default_app is None or _default_app_db != target_db:
+                _default_app = create_app(db_path=target_db)
+                _default_app_db = target_db
+            return _default_app
     raise AttributeError(name)

@@ -27,7 +27,7 @@ class CanaryBenchmark:
         When ``inject_jitter_pct > 0``, proportionally more SHA-256 iterations are run.
         """
         payload = b"canary_fixed_payload_for_host_drift_detection_perfguard_2026"
-        effective_iters = int(round(iters * (1.0 + max(0.0, inject_jitter_pct) / 100.0)))
+        effective_iters = round(iters * (1.0 + max(0.0, inject_jitter_pct) / 100.0))
         t0 = time.perf_counter_ns()
         curr = payload
         for _ in range(effective_iters):
@@ -69,12 +69,16 @@ class CanaryBenchmark:
         """
         base = np.asarray(base_canary_samples, dtype=np.float64)
         cand = np.asarray(cand_canary_samples, dtype=np.float64)
+        if base.ndim != 1 or cand.ndim != 1 or len(base) == 0 or len(cand) == 0:
+            raise ValueError("canary sample sequences must be non-empty 1-D arrays")
+        if not (np.all(np.isfinite(base)) and np.all(np.isfinite(cand)) and np.all(base > 0) and np.all(cand > 0)):
+            raise ValueError("canary samples must be finite and strictly positive (> 0)")
 
         base_med = float(np.median(base))
         cand_med = float(np.median(cand))
-        base_cv = float(1.4826 * np.median(np.abs(base - base_med)) / base_med) if base_med > 0 else 0.0
+        base_cv = float(1.4826 * np.median(np.abs(base - base_med)) / base_med)
 
-        shift_pct = 100.0 * (cand_med - base_med) / base_med if base_med > 0 else 0.0
+        shift_pct = 100.0 * (cand_med - base_med) / base_med
         allowed_noise_pct = min(100.0 * base_cv * drift_threshold_multiplier, max_allowed_noise_pct)
         is_drifted = bool(abs(shift_pct) > max(allowed_noise_pct, min_drift_pct))
 

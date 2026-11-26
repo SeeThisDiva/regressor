@@ -27,6 +27,7 @@ Method:
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -133,7 +134,33 @@ def compare_dual(
         pmu_flagged = pmu_res["verdict"] == "flag"
         pmu_shift = pmu_res["shift_pct"]
 
-        if time_flagged and pmu_flagged and pmu_shift > 0:
+        if time_flagged and time_res["shift_pct"] < 0:
+            if pmu_flagged and pmu_shift < 0:
+                attribution = "CONFIRMED_OPTIMIZATION"
+                confidence = "HIGH (99%)"
+                recommendation = (
+                    f"Real algorithmic speedup detected. {pmu_metric_name.title()} "
+                    f"decreased by {pmu_shift:+.2f}% along with latency."
+                )
+            elif abs(pmu_shift) <= 0.2:
+                attribution = "ENVIRONMENTAL_JITTER_DISPROVEN"
+                confidence = "HIGH (False Positive)"
+                recommendation = (
+                    f"Spurious speedup flag caused by host/hypervisor scheduling noise. Deterministic "
+                    f"{pmu_metric_name} changed by only {pmu_shift:+.2f}%."
+                )
+            elif pmu_shift < 0 and not pmu_flagged:
+                attribution = "BORDERLINE_OPTIMIZATION"
+                confidence = "MODERATE"
+                recommendation = (
+                    f"Latency speedup flagged, but {pmu_metric_name} shift ({pmu_shift:+.2f}%) "
+                    f"did not exceed the PMU noise floor."
+                )
+            else:
+                attribution = "ANOMALOUS_DIVERGENCE"
+                confidence = "INVESTIGATE"
+                recommendation = "Latency decreased while PMU counters increased. Possible layout/cache or I/O shift."
+        elif time_flagged and pmu_flagged and pmu_shift > 0:
             attribution = "CONFIRMED_CODE_REGRESSION"
             confidence = "HIGH (99%)"
             recommendation = (
@@ -213,11 +240,20 @@ def main():
     )
     args = ap.parse_args()
 
+    for label, path_str in (("baseline_dir", args.baseline_dir), ("candidate_dir", args.candidate_dir)):
+        if not Path(path_str).is_dir():
+            print(f"Error: {label} not found: {path_str}", file=sys.stderr)
+            return 1
+
     baseline = load_rep_summaries(args.baseline_dir)
     candidate = load_rep_summaries(args.candidate_dir)
+    if len(baseline) == 0 or len(candidate) == 0:
+        print("Error: baseline_dir and candidate_dir must each contain non-empty rep*.txt files.", file=sys.stderr)
+        return 1
     result = compare(baseline, candidate, args.alpha, args.noise_floor_multiplier)
     print(json.dumps(result, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

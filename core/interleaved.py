@@ -14,6 +14,7 @@ bias. A benchmark is flagged iff the Wilcoxon signed-rank test rejects zero shif
 at ``alpha`` AND the Walsh Hodges-Lehmann shift estimate exceeds ``min_effect_pct``.
 """
 
+import math
 import time
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -25,31 +26,39 @@ from adapters.base import BaseAdapter
 
 def min_wilcoxon_p(n: int) -> float:
     """Smallest two-sided p-value the exact Wilcoxon test can produce with ``n`` pairs."""
-    return 2.0 / (2 ** n)
+    if n < 1:
+        raise ValueError("n must be >= 1")
+    return math.ldexp(2.0, -n)
 
 
-def walsh_hodges_lehmann(d: np.ndarray) -> float:
+def walsh_hodges_lehmann(d: Sequence[float] | np.ndarray) -> float:
     """One-sample Hodges-Lehmann estimator: median of Walsh averages ``(d_i + d_j) / 2``, ``i <= j``."""
-    i, j = np.triu_indices(len(d))
-    return float(np.median((d[i] + d[j]) / 2.0))
+    arr = np.asarray(d, dtype=np.float64)
+    if arr.ndim != 1 or len(arr) == 0:
+        raise ValueError("walsh_hodges_lehmann requires a non-empty 1-D sequence")
+    i, j = np.triu_indices(len(arr))
+    return float(np.median((arr[i] + arr[j]) / 2.0))
 
 
 def bootstrap_ci(
-    d: np.ndarray,
+    d: Sequence[float] | np.ndarray,
     n_boot: int = 2000,
     level: float = 0.95,
     seed: int = 0,
 ) -> List[float]:
     """Compute a percentile bootstrap confidence interval for ``walsh_hodges_lehmann(d)``."""
+    arr = np.asarray(d, dtype=np.float64)
+    if arr.ndim != 1 or len(arr) == 0:
+        raise ValueError("bootstrap_ci requires a non-empty 1-D sequence")
     rng = np.random.default_rng(seed)
-    est = [walsh_hodges_lehmann(rng.choice(d, size=len(d), replace=True)) for _ in range(n_boot)]
+    est = [walsh_hodges_lehmann(rng.choice(arr, size=len(arr), replace=True)) for _ in range(n_boot)]
     lo, hi = np.percentile(est, [(1 - level) / 2 * 100, (1 + level) / 2 * 100])
     return [round(float(lo), 3), round(float(hi), 3)]
 
 
 def analyze_paired(
-    a_medians: List[float],
-    b_medians: List[float],
+    a_medians: Sequence[float],
+    b_medians: Sequence[float],
     alpha: float = 0.01,
     min_effect_pct: float = 1.0,
     require_ci_bound: bool = False,
@@ -57,15 +66,22 @@ def analyze_paired(
     """Compute paired Wilcoxon test, Hodges-Lehmann shift, and bootstrap CI from pair medians."""
     a = np.asarray(a_medians, dtype=np.float64)
     b = np.asarray(b_medians, dtype=np.float64)
-    if a.shape != b.shape or len(a) < 2:
-        raise ValueError("need two equal-length lists with at least 2 pairs")
+    if a.ndim != 1 or a.shape != b.shape or len(a) < 2:
+        raise ValueError("need two equal-length 1-D lists with at least 2 pairs")
     if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b)) and np.all(a > 0) and np.all(b > 0)):
         raise ValueError("paired medians must be finite and strictly positive (> 0)")
     d = 100.0 * (b - a) / a
 
     nonzero = d[d != 0]
-    if len(nonzero) == 0:
+    n_nonzero = len(nonzero)
+    min_p = min_wilcoxon_p(n_nonzero) if n_nonzero else 1.0
+    unanimous = bool(n_nonzero > 0 and (np.all(nonzero > 0) or np.all(nonzero < 0)))
+    if n_nonzero == 0:
         stat, p = 0.0, 1.0
+    elif unanimous:
+        # Exact symmetric sign-flip floor holds whenever every non-zero pair moves in the same
+        # direction, even when ties or N > 50 would trigger SciPy's asymptotic normal approx.
+        stat, p = 0.0, min_p
     else:
         stat, p = stats.wilcoxon(d, alternative="two-sided", zero_method="wilcox")
     hl = walsh_hodges_lehmann(d)
@@ -76,11 +92,9 @@ def analyze_paired(
     practical = ci_clears if require_ci_bound else bool(abs(hl) > min_effect_pct)
 
     # Exact Wilcoxon drops zero differences, so its p-value floor depends on non-zero pairs.
-    n_nonzero = int(len(nonzero))
-    min_p = min_wilcoxon_p(n_nonzero) if n_nonzero else 1.0
-    p_at_floor = bool(n_nonzero > 0 and p <= min_p * (1.0 + 1e-6))
+    p_at_floor = bool(unanimous or (n_nonzero > 0 and p <= min_p * (1.0 + 1e-6)))
     return {
-        "pairs": int(len(d)),
+        "pairs": len(d),
         "paired_diffs_pct": [round(float(x), 3) for x in d],
         "baseline_median_ns": round(float(np.median(a)), 1),
         "candidate_median_ns": round(float(np.median(b)), 1),

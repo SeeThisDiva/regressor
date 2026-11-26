@@ -18,36 +18,6 @@ class BuildResult:
 
 
 @dataclass
-class RunResult:
-    """Summary of a single benchmark repetition (one process invocation)."""
-
-    benchmark: str
-    rep_index: int
-    sample_file_path: str
-    median_ns: float
-    pmu_metrics: Dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class ComparisonResult:
-    """Structured result of comparing a candidate commit against a baseline."""
-
-    base_sha: str
-    cand_sha: str
-    benchmark: str
-    p_value: float
-    shift_pct: float
-    noise_floor_pct: float
-    verdict: str  # 'flag' or 'ok'
-    fdr_significant: bool = False
-    attribution: str = "NO_REGRESSION"
-    resolution_status: str = "unreviewed"  # 'unreviewed' | 'confirmed' | 'false_positive'
-    resolution_note: str = ""
-    canary_status: str = "NOT_RECORDED"  # 'OK' | 'ENVIRONMENT_SUSPECT' | 'NOT_RECORDED'
-    pmu_status: str = "UNAVAILABLE"  # only set otherwise if real hardware counters were read
-
-
-@dataclass
 class ProjectConfig:
     """Project configuration loaded from ``projects/<name>.toml``."""
 

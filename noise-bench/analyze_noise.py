@@ -26,15 +26,17 @@ def summarize_benchmark(outdir, bench):
 
     run_medians = []
     tail_ratios = []
+    iter_counts = []
     for path in files:
         with path.open(encoding="utf-8") as fh:
             vals = sorted(int(line) for line in fh if line.strip())
         if not vals:
             continue
         n = len(vals)
-        med = vals[n // 2]
+        med = statistics.median(vals)
         p99 = vals[int(n * 0.99)]
         run_medians.append(med)
+        iter_counts.append(n)
         tail_ratios.append(p99 / med if med > 0 else 0.0)
 
     if not run_medians:
@@ -47,7 +49,7 @@ def summarize_benchmark(outdir, bench):
 
     return {
         "reps": len(run_medians),
-        "iters": len(vals),
+        "iters": iter_counts[-1],
         "mean": mean_val,
         "stdev": stdev_val,
         "cv_pct": cv_pct,
@@ -77,15 +79,21 @@ def main():
         return 1
 
     print(f"Analyzing: {outdir}\n")
+    found_any = False
     for bench in BENCHES:
-        stats = summarize_benchmark(outdir, bench)
+        try:
+            stats = summarize_benchmark(outdir, bench)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"=== {bench} ===\n  skipped: {exc}\n")
+            continue
+        found_any = True
         print(f"=== {bench} ===")
         print(f"  across {stats['reps']} runs, each run's median of {stats['iters']} iters (ns):")
         print(f"    mean={stats['mean']:,.0f}  stdev={stats['stdev']:,.0f}  CV={stats['cv_pct']:.2f}%")
         print(f"    min={stats['min']:,}  max={stats['max']:,}  max/min={stats['max_over_min']:.2f}x")
         print("  within a single run, p99/p50 ratio (tail heaviness):")
         print(f"    mean={stats['tail_mean']:.2f}x  worst={stats['tail_worst']:.2f}x\n")
-    return 0
+    return 0 if found_any else 1
 
 
 if __name__ == "__main__":
