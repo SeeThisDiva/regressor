@@ -41,7 +41,7 @@ Examples:
 
   # Run an offline interleaved comparison pinned to cores 2 and 3
   ./scripts/run_in_container.sh --offline --cpuset 2,3 -- \
-    python3 regressor.py compare-interleaved --adapter RegexAdapter \
+    python3 -m regressor compare-interleaved --adapter RegexAdapter \
       --repo /work/regressor/regex --base 4733e28 --cand 3d79fe9 --pairs 12
 
   # Run incremental upstream collection inside the container (network enabled)

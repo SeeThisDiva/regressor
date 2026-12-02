@@ -83,14 +83,14 @@ if [ -f data/regex_history.json.gz ]; then
   echo "== reproduction (clean DB) =="
   tmp_db_dir="$(mktemp -d)" || exit 1
   db="$tmp_db_dir/verify.db"
-  out="$("$PY" regressor.py --db "$db" import-data data/regex_history.json.gz 2>&1)"; rc=$?
+  out="$("$PY" -m regressor --db "$db" import-data data/regex_history.json.gz 2>&1)"; rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "$out"
     echo "FAIL: import-data exit $rc"
     status=1
   else
     echo "$out" | tail -1
-    out="$("$PY" regressor.py --db "$db" batch regex --verify-legacy 2>&1)"; rc=$?
+    out="$("$PY" -m regressor --db "$db" batch regex --verify-legacy 2>&1)"; rc=$?
     if [ "$rc" -eq 0 ]; then
       echo "$out" | grep -E "Total Pairwise|Post-FDR|Same flag" | sed 's/^ *//'
     else

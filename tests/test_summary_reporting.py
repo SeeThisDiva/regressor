@@ -1,7 +1,7 @@
 """
 tests/test_summary_reporting.py
-Tests for publishable summary metrics, Wilson CI, triage overlay, flamegraph/issue
-sanitization, REST `/summary`, and `regressor.py summary` CLI output.
+Tests for study summary metrics, Wilson CI, triage overlay, flamegraph/issue
+sanitization, REST `/summary`, and `regressor summary` CLI output.
 """
 
 from __future__ import annotations
@@ -14,8 +14,8 @@ import pytest
 from scipy import stats
 
 import regressor
-from core.db import Database
-from core.report import (
+from regressor.core.db import Database
+from regressor.core.report import (
     compute_project_summary,
     compute_summary_from_records,
     discover_flamegraphs,

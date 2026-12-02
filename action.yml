@@ -103,7 +103,7 @@ runs:
         fi
 
         rc=0
-        python "$ACTION_PATH/regressor.py" compare-interleaved \
+        python -m regressor compare-interleaved \
           --adapter "$IN_ADAPTER" --repo "$IN_REPO" \
           --workdir "$IN_WORKDIR" \
           --base "$IN_BASE" --cand "$IN_HEAD" \

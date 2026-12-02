@@ -88,4 +88,4 @@ jobs:
       - name: Run pytest
         env:
           REQUIRE_RUST_BINARY: ${{ runner.os == 'Linux' && '1' || '0' }}
-        run: pytest --cov=core --cov=adapters --cov=server --cov-report=term-missing
+        run: pytest --cov=regressor --cov-report=term-missing

@@ -24,10 +24,10 @@ for p in (str(REPO_ROOT), str(HARNESS_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from adapters.regex_adapter import RegexAdapter  # noqa: E402
-from core.canary import CanaryBenchmark  # noqa: E402
-from core.detector import bh_fdr_correct  # noqa: E402
-from core.interleaved import run_interleaved  # noqa: E402
+from regressor.adapters.regex_adapter import RegexAdapter  # noqa: E402
+from regressor.core.canary import CanaryBenchmark  # noqa: E402
+from regressor.core.detector import bh_fdr_correct  # noqa: E402
+from regressor.core.interleaved import run_interleaved  # noqa: E402
 from run_study3 import PinnedExecutionContext, detect_p_core_cpu  # noqa: E402
 
 
@@ -126,7 +126,7 @@ def main() -> int:
         "--workdir",
         type=Path,
         default=Path(tempfile.gettempdir()) / "regressor-triage-builds",
-        help="Isolated build directory outside OneDrive",
+        help="Isolated build directory outside cloud-synced directories",
     )
     ap.add_argument(
         "--iters-config",

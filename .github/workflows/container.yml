@@ -37,7 +37,7 @@ jobs:
             --offline \
             --no-tty \
             --results-dir "$PWD/smoke-results" \
-            -- python3 regressor.py compare-interleaved \
+            -- python3 -m regressor compare-interleaved \
               --adapter RegexAdapter \
               --repo /work/regressor/regex \
               --base 4733e28ba4f281f643ce93e4089eccbb9a9d5a5a \

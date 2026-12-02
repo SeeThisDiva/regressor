@@ -47,14 +47,10 @@ dev = [
 ]
 
 [project.scripts]
-regressor = "regressor:main"
+regressor = "regressor.cli:main"
 
-# Flat layout with several top-level packages: list them explicitly, otherwise setuptools'
-# auto-discovery refuses to build. The CLI resolves projects/, data/, noise-bench/ and ui/
-# relative to the checkout, so install editable (`pip install -e .`) and run from the repo.
-[tool.setuptools]
-py-modules = ["regressor"]
-packages = ["core", "adapters", "server"]
+[tool.setuptools.packages.find]
+include = ["regressor*"]
 
 [tool.pytest.ini_options]
 minversion = "7.0"

@@ -20,14 +20,15 @@ from typing import List, Optional
 import pytest
 import yaml
 
-from adapters.base import BaseAdapter
-from core.models import BuildResult
+from regressor.adapters.base import BaseAdapter
+from regressor.core.models import BuildResult
 from scripts.continuous_collect import (
     discover_new_commits,
     load_recorded_state,
     resolve_dataset_path,
     run_continuous_collection,
 )
+from tests.helpers import assert_no_local_paths_or_placeholders
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -320,8 +321,7 @@ def test_shell_scripts_lf_and_strict_mode(rel_path: str):
     text = raw.decode("utf-8")
     assert text.startswith("#!/usr/bin/env bash\n")
     assert "set -euo pipefail" in text
-    assert "file://" not in text
-    assert "Users/Dev" not in text and "Users\\Dev" not in text
+    assert_no_local_paths_or_placeholders(text, rel_path)
 
 
 def test_pin_host_and_run_in_container_safety_and_dry_run(tmp_path: Path):
@@ -362,7 +362,7 @@ def test_pin_host_and_run_in_container_safety_and_dry_run(tmp_path: Path):
     )
     assert p_cpu0.returncode == 2
 
-    # run_in_container.sh --dry-run --build --offline --cpuset 2,3 --no-tty -- python3 regressor.py --help
+    # run_in_container.sh --dry-run --build --offline --cpuset 2,3 --no-tty -- python3 -m regressor --help
     p_run = subprocess.run(
         [
             bash,
@@ -377,7 +377,8 @@ def test_pin_host_and_run_in_container_safety_and_dry_run(tmp_path: Path):
             str(tmp_path / "res"),
             "--",
             "python3",
-            "regressor.py",
+            "-m",
+            "regressor",
             "--help",
         ],
         capture_output=True,
@@ -621,6 +622,4 @@ def test_continuous_collect_cli_help_and_platform_docs_hygiene():
         "scripts/continuous_collect.py",
     ):
         text = (ROOT / rel).read_text(encoding="utf-8")
-        assert "file://" not in text, f"{rel} contains file:// URL"
-        assert "Users/Dev" not in text and "Users\\Dev" not in text, f"{rel} contains hardcoded user path"
-        assert "Dev Gupta" not in text and "YOUR_USER" not in text, f"{rel} contains author/placeholder token"
+        assert_no_local_paths_or_placeholders(text, rel)

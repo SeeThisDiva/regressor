@@ -3,14 +3,28 @@ tests/helpers.py
 Shared test fixtures/helpers for stubbed adapters, SQLite seeding, and FastAPI test clients.
 """
 
+import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import pytest
 
-from adapters.base import BaseAdapter
-from core.db import Database
-from core.models import BuildResult
+from regressor.adapters.base import BaseAdapter
+from regressor.core.db import Database
+from regressor.core.models import BuildResult
+
+LOCAL_USER_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:)?[/\\]Users[/\\][^/\\\s'\"]+"
+    r"|/home/(?!regressor\b)[a-z_][a-z0-9_-]*[/\\]"
+)
+PLACEHOLDER_TOKEN_RE = re.compile(r"\bYOUR_USER\b|dev@example")
+
+
+def assert_no_local_paths_or_placeholders(text: str, label: str) -> None:
+    """Assert ``text`` contains no file:// URLs, local home-directory paths, or author placeholders."""
+    assert "file://" not in text, f"{label} contains a file:// URL"
+    assert not LOCAL_USER_PATH_RE.search(text), f"{label} contains a hardcoded local user path"
+    assert not PLACEHOLDER_TOKEN_RE.search(text), f"{label} contains an unresolved placeholder token"
 
 
 class StubAdapter(BaseAdapter):
@@ -145,6 +159,6 @@ def make_test_client(db_path: Path):
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
 
-    from server.app import create_app
+    from regressor.server.app import create_app
 
     return TestClient(create_app(db_path=str(db_path)))

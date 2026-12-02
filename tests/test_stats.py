@@ -7,13 +7,13 @@ import numpy as np
 import pytest
 from scipy import stats
 
-from core.canary import CanaryBenchmark
-from core.detector import (
+from regressor.core.canary import CanaryBenchmark
+from regressor.core.detector import (
     bh_fdr_correct,
     compare_distributions,
     hodges_lehmann,
 )
-from core.series_detector import energy_distance_1d
+from regressor.core.series_detector import energy_distance_1d
 
 
 def test_hodges_lehmann_against_median_diff():

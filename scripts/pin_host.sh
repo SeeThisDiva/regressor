@@ -39,7 +39,7 @@ Kernel Boot Isolation Guidance (persistent across reboots):
 
 Running Benchmarks Pinned to an Isolated Core:
   taskset -c 2 nice -n -20 ./noise-bench/target/release/noise-bench find_iter_userid 2000 200
-  taskset -c 2 nice -n -20 python3 regressor.py compare-interleaved --adapter RegexAdapter ...
+  taskset -c 2 nice -n -20 python3 -m regressor compare-interleaved --adapter RegexAdapter ...
 EOF
 }
 
@@ -135,8 +135,8 @@ print_guidance() {
   echo "     Verify after reboot: grep -E 'isolcpus|nohz_full|rcu_nocbs' /proc/cmdline"
   echo "  2. Run pinned to core ${FIRST_CPU} at high scheduling priority:"
   echo "       taskset -c ${FIRST_CPU} nice -n -20 ./noise-bench/target/release/noise-bench find_iter_userid 2000 200"
-  echo "       taskset -c ${FIRST_CPU} nice -n -20 python3 regressor.py compare-interleaved --adapter RegexAdapter --repo regex --base <shaA> --cand <shaB>"
-  echo "  3. Verify baseline CV < 10.5% before historical sweeps (see SETUP.md)."
+  echo "       taskset -c ${FIRST_CPU} nice -n -20 python3 -m regressor compare-interleaved --adapter RegexAdapter --repo regex --base <shaA> --cand <shaB>"
+  echo "  3. Verify baseline CV < 10.5% before historical sweeps (see docs/SETUP.md)."
 }
 
 show_status() {

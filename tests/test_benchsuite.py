@@ -17,8 +17,8 @@ from pathlib import Path
 
 import pytest
 
-from adapters.regex_adapter import RegexAdapter
-from core.models import BuildResult
+from regressor.adapters.regex_adapter import RegexAdapter
+from regressor.core.models import BuildResult
 
 ROOT = Path(__file__).resolve().parent.parent
 NOISE_BENCH = ROOT / "noise-bench"

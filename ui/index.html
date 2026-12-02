@@ -35,7 +35,7 @@
   a:hover { text-decoration: underline; }
   .wrap { max-width: 1200px; margin: 0 auto; padding: 0 24px; }
 
-  /* === Masthead & Publishable Summary Statline === */
+  /* === Masthead & Triage Summary Statline === */
   header.masthead { border-bottom: 1px solid var(--hairline); padding: 40px 0 28px; }
   .top-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 18px; }
   .top-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -272,7 +272,7 @@
 <body>
 <div class="wrap">
 
-  <!-- Masthead & Publishable Summary Panel -->
+  <!-- Masthead & Triage Summary Panel -->
   <header class="masthead">
     <div class="top-bar">
       <div class="eyebrow">performance ledger &nbsp;·&nbsp; <span class="repo" id="active-repo">–</span> &nbsp;·&nbsp; continuous detection</div>
@@ -282,7 +282,7 @@
       </div>
     </div>
     <h1 class="hero" id="hero-headline">Loading…</h1>
-    <div class="hero-sub" id="hero-subline">Fetching project telemetry and publishable summary…</div>
+    <div class="hero-sub" id="hero-subline">Fetching project telemetry and triage summary…</div>
     <div class="statline">
       <div class="stat"><div class="n" id="stat-commits">–</div><div class="l">commits analyzed</div><div class="sub" id="stat-benchmarks-sub">–</div></div>
       <div class="stat"><div class="n" id="stat-comparisons">–</div><div class="l">comparisons</div></div>
@@ -843,7 +843,7 @@ async function loadProjectData(proj) {
   }
 }
 
-// === Section 4: Masthead & Publishable Summary ===
+// === Section 4: Masthead & Triage Summary ===
 function updateMasthead() {
   const sum = summaryData || {};
   const flags = getFlaggedComparisons(projectComparisons);
@@ -888,7 +888,10 @@ function updateMasthead() {
   issuesBar.replaceChildren();
   const issues = sum.upstream_issues || [];
   if (issues.length === 0) {
-    issuesBar.appendChild(el("span", { text: "Upstream issues: none filed (0 confirmed regressions)." }));
+    const noneMsg = confirmedN > 0
+      ? "Upstream issues: none filed (confirmed slowdown documented upstream; see case study)."
+      : "Upstream issues: none filed (0 confirmed regressions).";
+    issuesBar.appendChild(el("span", { text: noneMsg }));
   } else {
     issuesBar.appendChild(el("span", { text: `Upstream issues (${issues.length}):` }));
     issues.forEach((item) => {

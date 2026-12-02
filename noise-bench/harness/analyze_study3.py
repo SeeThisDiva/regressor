@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Phase C analysis and export driver for Study 3.
+Analysis and export driver for Study 3.
 
-Executes `regressor.py batch regex --fdr by`, E-Divisive `changepoint` per
+Executes `regressor batch regex --fdr by`, E-Divisive `changepoint` per
 benchmark, three-way `evaluate-power` calibration, exports
 `data/regex_study3_history.json.gz`, and writes `noise-bench/results/study3_analysis.json`.
 """
@@ -51,7 +51,7 @@ def validate_raw_inputs(
         "Raw per-iteration samples for Study 3 and the working Study 3 SQLite DB were not retained "
         f"in this repository. Retained per-run medians live in {PORTABLE_STUDY3_DATA} "
         f"and saved analysis metrics live in {STUDY3_ANALYSIS_JSON}. "
-        "Run `python regressor.py summary regex --study study3` to compute summary metrics offline, "
+        "Run `regressor summary regex --study study3` to compute summary metrics offline, "
         "or run `noise-bench/harness/run_study3.py` to regenerate fresh local data "
         "(note: new runs will not give identical numbers)."
     )
@@ -65,14 +65,14 @@ def _sanitize_cli_output(text: str) -> str:
 
 def _run_cli(args: List[str]) -> str:
     proc = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "regressor.py"), *args],
+        [sys.executable, "-m", "regressor", *args],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
         timeout=600,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"regressor.py {' '.join(args)} failed (rc={proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
+        raise RuntimeError(f"regressor {' '.join(args)} failed (rc={proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
     return _sanitize_cli_output(proc.stdout)
 
 
@@ -105,17 +105,17 @@ def analyze_study3(
 
     import numpy as np
 
-    from core.db import Database
-    from core.detector import bh_fdr_correct, compare_distributions
-    from core.power import (
+    from regressor.core.db import Database
+    from regressor.core.detector import bh_fdr_correct, compare_distributions
+    from regressor.core.power import (
         aa_contiguous_split,
         aa_random_split,
         evaluate_power_curve,
         load_session_medians,
         null_transition_fpr,
     )
-    from core.series_detector import detect_series_changepoints_edivisive
-    from core.session import find_session_break_indices, is_session_break, session_gap_minutes
+    from regressor.core.series_detector import detect_series_changepoints_edivisive
+    from regressor.core.session import find_session_break_indices, is_session_break, session_gap_minutes
 
     # 1. Execute authoritative CLI commands: batch (--fdr by) and export-data.
     batch_stdout = _run_cli(["--db", str(db_path), "batch", "regex", "--fdr", "by"])

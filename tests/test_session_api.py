@@ -5,7 +5,7 @@ Session-break accounting in core.session and its exposure through the dashboard 
 
 import pytest
 
-from core.session import SESSION_BREAK_MIN, is_session_break, session_gap_minutes
+from regressor.core.session import SESSION_BREAK_MIN, is_session_break, session_gap_minutes
 from tests.helpers import make_test_client, seed_project_db
 
 

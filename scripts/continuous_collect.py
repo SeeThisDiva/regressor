@@ -31,14 +31,14 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import regressor
-from adapters.base import BaseAdapter
-from adapters.regex_adapter import RegexAdapter
-from core.bisect import validate_git_ref
-from core.canary import CanaryBenchmark
-from core.db import Database
-from core.report import _safe_md, load_project_noise_floor_multiplier, validate_project_name
-from core.series_detector import detect_series_changepoints_edivisive
-from core.session import find_session_break_indices, is_session_break
+from regressor.adapters.base import BaseAdapter
+from regressor.adapters.regex_adapter import RegexAdapter
+from regressor.core.bisect import validate_git_ref
+from regressor.core.canary import CanaryBenchmark
+from regressor.core.db import Database
+from regressor.core.report import _safe_md, load_project_noise_floor_multiplier, validate_project_name
+from regressor.core.series_detector import detect_series_changepoints_edivisive
+from regressor.core.session import find_session_break_indices, is_session_break
 
 DATASET_CANDIDATES = (
     "data/regex_continuous_history.json.gz",

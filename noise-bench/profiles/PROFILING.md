@@ -1,5 +1,7 @@
 # Windows & Cross-Platform Profiling for Differential Flamegraphs
 
+> **Archived Raw Profiles**: Generated `.folded` stack files, `interleaved_*.json` confirmations, and `asm_diff_*.json` instruction diffs from Study 3 were moved out of git to `study3-raw-profiles-and-analysis.tar.gz` on the [`v0.2.0` GitHub Release](https://github.com/SeeThisDiva/regressor/releases/tag/v0.2.0). Rendered differential SVGs remain in [`assets/flamegraphs/`](../../assets/flamegraphs/).
+
 `noise-bench/analyze/flamegraph.py` consumes Brendan Gregg folded stack files (`frame1;frame2 <count>`) and produces interactive differential SVGs (`Red = hotter in candidate`, `Blue = cooler in candidate`). On Linux, folded stacks can be recorded directly with `perf record` + `stackcollapse-perf.pl`.
 
 ## Windows 11 Non-Admin Status (`blondie` / `samply`)

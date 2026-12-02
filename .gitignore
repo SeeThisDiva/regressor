@@ -10,6 +10,12 @@ noise-bench/results/study2_commits/
 noise-bench/results/study3/
 noise-bench/results/study3_baseline/
 noise-bench/results/study3_commits/
+noise-bench/results/commits/
+noise-bench/results/*_baseline/
+noise-bench/logs/
+noise-bench/validation/
+noise-bench/profiles/*.folded
+noise-bench/profiles/*.json
 regex/
 
 # Generated report outputs from local CLI smoke runs

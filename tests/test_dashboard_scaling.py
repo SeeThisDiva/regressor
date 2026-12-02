@@ -16,7 +16,7 @@ from typing import Dict, List
 import pytest
 
 import regressor
-from server.app import create_app, export_static_site
+from regressor.server.app import create_app, export_static_site
 from tests.helpers import seed_project_db
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -188,7 +188,7 @@ def test_25_benchmark_series_ci_triage_flamegraphs_and_query_budget(scaled_env, 
 
     opened = []
     real_connect = sqlite3.connect
-    monkeypatch.setattr("core.db.sqlite3.connect", lambda *a, **k: (opened.append(1), real_connect(*a, **k))[1])
+    monkeypatch.setattr("regressor.core.db.sqlite3.connect", lambda *a, **k: (opened.append(1), real_connect(*a, **k))[1])
 
     res = client.get("/api/projects/regex/series")
     assert res.status_code == 200

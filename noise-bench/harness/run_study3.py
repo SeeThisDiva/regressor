@@ -42,10 +42,10 @@ REPO_ROOT = NOISE_BENCH_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import adapters.regex_adapter as regex_adapter_mod  # noqa: E402
-from adapters.regex_adapter import RegexAdapter  # noqa: E402
-from core.canary import CanaryBenchmark  # noqa: E402
-from core.db import Database  # noqa: E402
+import regressor.adapters.regex_adapter as regex_adapter_mod  # noqa: E402
+from regressor.adapters.regex_adapter import RegexAdapter  # noqa: E402
+from regressor.core.canary import CanaryBenchmark  # noqa: E402
+from regressor.core.db import Database  # noqa: E402
 
 DEFAULT_COMMITS_FILE = HARNESS_DIR / "commits_study3.txt"
 DEFAULT_COMMITS_META = HARNESS_DIR / "commits_study3.json"
@@ -503,7 +503,7 @@ def run_baseline_session(
     high_priority: bool,
     keep_worktrees: bool,
 ) -> int:
-    """Collect a single-session baseline (`*_repNNN.txt`) for `regressor.py evaluate-power`."""
+    """Collect a single-session baseline (`*_repNNN.txt`) for `regressor evaluate-power`."""
     meta = resolve_commit_meta(adapter.regex_repo_dir, ref)
     outdir.mkdir(parents=True, exist_ok=True)
     print(f"[baseline] Building {meta['short_sha']} ({meta['subject']}) ...", flush=True)
@@ -570,11 +570,17 @@ def validate_resume_state(args: argparse.Namespace) -> None:
     progress_log = Path(args.log_dir) / "study3_progress.jsonl"
 
     explicit_resume = bool(getattr(args, "resume", False)) or args.start_index > 1
+    default_archived = (
+        db_path.resolve() == DEFAULT_DB_PATH.resolve()
+        and results_dir.resolve() == DEFAULT_RESULTS_DIR.resolve()
+        and (NOISE_BENCH_DIR / "results" / "study3_analysis.json").is_file()
+    )
     has_partial_state = (
         checkpoint_path.is_file()
         or progress_log.is_file()
         or db_path.is_file()
         or results_dir.is_dir()
+        or default_archived
     )
     implicit_resume = (not args.force) and has_partial_state
     if not (explicit_resume or implicit_resume):
@@ -593,7 +599,7 @@ def validate_resume_state(args: argparse.Namespace) -> None:
         f"Cannot resume Study 3; missing {missing_desc}. "
         "Raw per-iteration samples for Study 3 and the working Study 3 SQLite DB were not retained "
         f"in this repository. Retained per-run medians live in {PORTABLE_STUDY3_DATA} "
-        "(run `python regressor.py summary regex --study study3` to summarize offline). "
+        "(run `regressor summary regex --study study3` to summarize offline). "
         "To start a fresh local collection run instead, pass `--force` or specify fresh "
         "`--db`, `--results-dir`, and `--log-dir` paths (new runs regenerate data and will not give identical numbers)."
     )

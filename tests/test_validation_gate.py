@@ -6,7 +6,7 @@ Deterministic checks of the synthetic validation gate using a seeded simulated a
 
 import numpy as np
 
-from core.validation import validate_adapter_synthetic
+from regressor.core.validation import validate_adapter_synthetic
 from tests.helpers import StubAdapter
 
 

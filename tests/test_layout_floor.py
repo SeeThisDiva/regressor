@@ -15,8 +15,8 @@ from typing import Any, Dict
 import numpy as np
 import pytest
 
-from core.detector import compare_distributions
-from core.layout_floor import evaluate_study3_layout_floor, is_null_control_subject
+from regressor.core.detector import compare_distributions
+from regressor.core.layout_floor import evaluate_study3_layout_floor, is_null_control_subject
 
 ROOT = Path(__file__).resolve().parent.parent
 STUDY3_DATA = ROOT / "data" / "regex_study3_history.json.gz"
@@ -168,10 +168,9 @@ def test_docs_match_calibrated_layout_floor_section(layout_floor_result: Dict[st
     ):
         assert token in report, f"REPORT.md missing post-hoc layout floor token: {token!r}"
 
-    assert "Calibrated layout floor (post hoc)" in readme
+    assert "layout floor" in readme.lower()
+    assert "29.93%" in readme
     assert f"{oof['after_fpr_pct']:.2f}%" in readme
     assert oof_ci in readme
-    assert "22/24 = 91.67%" in readme
-    assert "[74.15%, 97.68%]" in readme
-    assert "16/18 = 88.89%" in readme
-    assert "[67.20%, 96.90%]" in readme
+    assert "267 -> 24" in readme
+    assert "256 -> 18" in readme
